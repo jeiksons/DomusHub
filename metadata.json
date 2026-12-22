@@ -1,0 +1,6 @@
+{
+  "name": "DomusHub Local",
+  "description": "Central local de automação residencial com controle em tempo real via HTTP REST e WebSocket para Clima, Iluminação, Mídia & TV, Câmeras RTSP e Motor de Rotinas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
