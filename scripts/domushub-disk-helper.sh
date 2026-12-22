@@ -10,9 +10,8 @@ umask 022
 fail() {
   local msg="$1"
   local code="${2:-1}"
-  # Escapa aspas e barras para JSON simples
   local escaped
-  escaped=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' ')
+  escaped=$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\r\n' '  ')
   printf '{"ok":false,"error":"%s"}\n' "$escaped"
   exit "$code"
 }
@@ -80,10 +79,57 @@ ensure_not_os_disk() {
   done
 }
 
+is_posix_fs() {
+  case "$1" in
+    ext2|ext3|ext4|xfs|btrfs|f2fs)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+mount_opts_for_fs() {
+  local fstype="$1"
+  local owner="$2"
+  local owner_uid owner_gid
+  owner_uid=$(id -u "$owner")
+  owner_gid=$(id -g "$owner")
+
+  case "$fstype" in
+    ext2|ext3|ext4|xfs|btrfs|f2fs)
+      printf 'defaults,nofail,noatime,x-systemd.device-timeout=5s'
+      ;;
+    ntfs|ntfs3|fuseblk|ntfs-3g|vfat|exfat)
+      printf 'defaults,nofail,noatime,uid=%s,gid=%s,umask=022,x-systemd.device-timeout=5s' "$owner_uid" "$owner_gid"
+      ;;
+    *)
+      printf 'defaults,nofail,noatime,x-systemd.device-timeout=5s'
+      ;;
+  esac
+}
+
+live_mount_opts_for_fs() {
+  local fstype="$1"
+  local owner="$2"
+  local owner_uid owner_gid
+  owner_uid=$(id -u "$owner")
+  owner_gid=$(id -g "$owner")
+
+  case "$fstype" in
+    ntfs|ntfs3|fuseblk|ntfs-3g|vfat|exfat)
+      printf 'uid=%s,gid=%s,umask=022' "$owner_uid" "$owner_gid"
+      ;;
+    *)
+      printf ''
+      ;;
+  esac
+}
+
 update_fstab_entry() {
   local dev="$1"
   local mountpoint="$2"
   local fstype="$3"
+  local owner="$4"
 
   local uuid
   uuid=$(blkid -s UUID -o value "$dev" 2>/dev/null || true)
@@ -91,31 +137,24 @@ update_fstab_entry() {
     return 0
   fi
 
-  local opts="defaults,nofail,noatime,x-systemd.device-timeout=5s"
+  local fstab_fs="$fstype"
   case "$fstype" in
-    ext2|ext3|ext4)
-      opts="defaults,nofail,noatime,x-systemd.device-timeout=5s"
-      ;;
     ntfs|ntfs3|fuseblk)
-      fstype="ntfs-3g"
-      if ! command -v mount.ntfs-3g >/dev/null 2>&1; then
-        fstype="auto"
+      if command -v mount.ntfs-3g >/dev/null 2>&1; then
+        fstab_fs="ntfs-3g"
+      else
+        fstab_fs="auto"
       fi
-      opts="defaults,nofail,noatime,x-systemd.device-timeout=5s"
-      ;;
-    vfat|exfat)
-      opts="defaults,nofail,noatime,umask=022,x-systemd.device-timeout=5s"
-      ;;
-    *)
-      opts="defaults,nofail,noatime,x-systemd.device-timeout=5s"
       ;;
   esac
+
+  local opts
+  opts=$(mount_opts_for_fs "$fstab_fs" "$owner")
 
   local fstab="/etc/fstab"
   local tmp_fstab
   tmp_fstab=$(mktemp /etc/fstab.domushub.XXXXXX)
 
-  # Remove entradas antigas para o mesmo UUID ou mesmo ponto de montagem (e comentário adjacente gerenciado)
   awk -v u="UUID=${uuid}" -v mp="$mountpoint" '
     $0 == "# domushub-managed:" mp { next }
     $0 ~ "^#" { print; next }
@@ -123,7 +162,7 @@ update_fstab_entry() {
     { print }
   ' "$fstab" > "$tmp_fstab"
 
-  printf '# domushub-managed:%s\nUUID=%s %s %s %s 0 2\n' "$mountpoint" "$uuid" "$mountpoint" "$fstype" "$opts" >> "$tmp_fstab"
+  printf '# domushub-managed:%s\nUUID=%s %s %s %s 0 2\n' "$mountpoint" "$uuid" "$mountpoint" "$fstab_fs" "$opts" >> "$tmp_fstab"
   chmod 0644 "$tmp_fstab"
   mv "$tmp_fstab" "$fstab"
 }
@@ -131,10 +170,13 @@ update_fstab_entry() {
 prepare_recordings_dir() {
   local mountpoint="$1"
   local owner="$2"
+  local fstype="${3:-}"
   local rec_dir="${mountpoint}/domushub-recordings"
   mkdir -p "$rec_dir"
-  chown "${owner}:${owner}" "$rec_dir"
-  chmod 0755 "$rec_dir"
+  if [[ -z "$fstype" ]] || is_posix_fs "$fstype"; then
+    chown "${owner}:${owner}" "$rec_dir" 2>/dev/null || true
+    chmod 0755 "$rec_dir" 2>/dev/null || true
+  fi
   printf '%s' "$rec_dir"
 }
 
@@ -169,17 +211,24 @@ case "$cmd" in
       fail "O ponto de montagem $mountpoint já está em uso." 4
     fi
 
-    if ! mount "$dev" "$mountpoint"; then
-      fail "Não foi possível montar $dev em $mountpoint." 6
+    live_opts=$(live_mount_opts_for_fs "$fstype" "$owner")
+    mount_err=""
+    if [[ -n "$live_opts" ]]; then
+      if ! mount_err=$(mount -o "$live_opts" "$dev" "$mountpoint" 2>&1); then
+        fail "Não foi possível montar $dev ($fstype): ${mount_err:-verifique se o disco foi desconectado com segurança}" 6
+      fi
+    else
+      if ! mount_err=$(mount "$dev" "$mountpoint" 2>&1); then
+        fail "Não foi possível montar $dev ($fstype): ${mount_err:-erro desconhecido}" 6
+      fi
     fi
 
-    # Ajusta dono do diretório raiz se o sistema de arquivos suportar POSIX
-    if [[ "$fstype" == ext* || "$fstype" == xfs || "$fstype" == btrfs ]]; then
-      chown "${owner}:${owner}" "$mountpoint" || true
+    if is_posix_fs "$fstype"; then
+      chown "${owner}:${owner}" "$mountpoint" 2>/dev/null || true
     fi
 
-    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner")
-    update_fstab_entry "$dev" "$mountpoint" "$fstype" || true
+    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner" "$fstype")
+    update_fstab_entry "$dev" "$mountpoint" "$fstype" "$owner" || true
 
     printf '{"ok":true,"devicePath":"%s","mountpoint":"%s","recordingsDir":"%s","fstype":"%s","persistent":true}\n' \
       "$dev" "$mountpoint" "$rec_dir" "$fstype"
@@ -210,24 +259,22 @@ case "$cmd" in
       fail "O ponto de montagem $mountpoint já está em uso." 4
     fi
 
-    # Formata em ext4 com -m 1 (reserva só 1% pro root em vez de 5% -> mais espaço pro NVR)
-    if ! mkfs.ext4 -F -m 1 -L "$label" "$dev" >/dev/null 2>&1; then
-      fail "Falha ao formatar $dev em ext4." 6
+    if ! mkfs_err=$(mkfs.ext4 -F -m 1 -L "$label" "$dev" 2>&1); then
+      fail "Falha ao formatar $dev em ext4: ${mkfs_err:-erro desconhecido}" 6
     fi
 
-    # Aguarda o kernel atualizar o UUID
     if command -v udevadm >/dev/null 2>&1; then
       udevadm settle --timeout=5 >/dev/null 2>&1 || true
     fi
 
     mkdir -p "$mountpoint"
-    if ! mount "$dev" "$mountpoint"; then
-      fail "Disco formatado, mas falhou ao montar em $mountpoint." 6
+    if ! mount_err=$(mount "$dev" "$mountpoint" 2>&1); then
+      fail "Disco formatado, mas falhou ao montar em $mountpoint: ${mount_err:-erro desconhecido}" 6
     fi
 
     chown "${owner}:${owner}" "$mountpoint"
-    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner")
-    update_fstab_entry "$dev" "$mountpoint" "ext4" || true
+    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner" "ext4")
+    update_fstab_entry "$dev" "$mountpoint" "ext4" "$owner" || true
 
     printf '{"ok":true,"devicePath":"%s","mountpoint":"%s","recordingsDir":"%s","fstype":"ext4","label":"%s","persistent":true}\n' \
       "$dev" "$mountpoint" "$rec_dir" "$label"
@@ -242,7 +289,6 @@ case "$cmd" in
     if [[ ! "$mountpoint" =~ ^/[a-zA-Z0-9._/-]+$ ]]; then
       fail "Ponto de montagem inválido." 2
     fi
-    # Remove barra final se houver
     mountpoint="${mountpoint%/}"
     if [[ -z "$mountpoint" ]] || is_system_mountpoint "$mountpoint"; then
       fail "Não é permitido alterar permissões neste diretório do sistema." 4
@@ -251,7 +297,8 @@ case "$cmd" in
       fail "O diretório informado não é um ponto de montagem ativo." 3
     fi
 
-    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner")
+    fstype=$(findmnt -nr -o FSTYPE "$mountpoint" 2>/dev/null || true)
+    rec_dir=$(prepare_recordings_dir "$mountpoint" "$owner" "$fstype")
     printf '{"ok":true,"mountpoint":"%s","recordingsDir":"%s"}\n' "$mountpoint" "$rec_dir"
     ;;
 

@@ -410,11 +410,18 @@ export function useHubConnection(customBaseUrl: string) {
     }): Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}> => {
       setBusy('storage-disk-mount', true);
       try {
-        const res = await fetch(buildHttpUrl('/api/storage/disks/mount'), {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
+        let res: Response;
+        try {
+          res = await fetch(buildHttpUrl('/api/storage/disks/mount'), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+          });
+        } catch {
+          throw new Error(
+            'Não foi possível completar a requisição (o servidor pode ter reiniciado ou a montagem demorou). Clique em "Detectar Novo Disco" para conferir o status.',
+          );
+        }
         const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {
           error?: string;
           mountpoint?: string;
@@ -441,11 +448,18 @@ export function useHubConnection(customBaseUrl: string) {
     }): Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}> => {
       setBusy('storage-disk-format', true);
       try {
-        const res = await fetch(buildHttpUrl('/api/storage/disks/format-mount'), {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
+        let res: Response;
+        try {
+          res = await fetch(buildHttpUrl('/api/storage/disks/format-mount'), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+          });
+        } catch {
+          throw new Error(
+            'A conexão caiu durante a formatação. Aguarde alguns segundos e clique em "Detectar Novo Disco" para conferir o status.',
+          );
+        }
         const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {
           error?: string;
           mountpoint?: string;
@@ -470,11 +484,18 @@ export function useHubConnection(customBaseUrl: string) {
     }): Promise<StorageStatusResponse> => {
       setBusy('storage-disk-grant', true);
       try {
-        const res = await fetch(buildHttpUrl('/api/storage/disks/grant-access'), {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify(payload),
-        });
+        let res: Response;
+        try {
+          res = await fetch(buildHttpUrl('/api/storage/disks/grant-access'), {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify(payload),
+          });
+        } catch {
+          throw new Error(
+            'Sem resposta do servidor ao liberar permissão. Aguarde alguns segundos e clique em "Detectar Novo Disco".',
+          );
+        }
         const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {error?: string};
         if (!res.ok) {
           throw new Error(data.error || `HTTP ${res.status}`);
