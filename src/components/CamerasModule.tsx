@@ -641,11 +641,9 @@ export function CamerasModule({
           className="h-full w-full object-cover"
         />
 
-        <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/55" />
-
         {/* Topo do slot */}
-        <div className="absolute left-2.5 right-2.5 top-2 flex items-center justify-between gap-2 text-[11px] text-white">
-          <span className="flex items-center gap-1.5 font-mono font-medium truncate drop-shadow">
+        <div className="absolute left-2 right-2 top-2 flex items-center justify-between gap-2 text-[11px] text-white">
+          <span className="flex items-center gap-1.5 rounded bg-black/55 px-1.5 py-0.5 font-mono font-medium truncate">
             <span
               className={`h-2 w-2 rounded-full shrink-0 ${
                 cam.recording
@@ -657,7 +655,7 @@ export function CamerasModule({
             />
             <span className="truncate">{cam.name}</span>
           </span>
-          <span className="font-mono tabular-nums text-slate-200 shrink-0 drop-shadow">
+          <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono tabular-nums text-slate-100 shrink-0">
             {feed.isLiveStream
               ? streamActive
                 ? `#${meta?.frameCount ?? 0} · ${meta?.transport ?? 'TCP'}`
@@ -674,8 +672,8 @@ export function CamerasModule({
         )}
 
         {/* Barra inferior de ações rápidas */}
-        <div className="absolute bottom-2 left-2.5 right-2.5 flex items-center justify-between gap-2">
-          <span className="font-mono text-[10px] text-slate-200 drop-shadow">
+        <div className="absolute bottom-2 left-2 right-2 flex items-center justify-between gap-2">
+          <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono text-[10px] text-slate-100">
             {cam.recording ? 'REC · ' : ''}
             {cam.room}
           </span>
@@ -1125,10 +1123,8 @@ export function CamerasModule({
                         </div>
                       )}
 
-                      <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-black/45" />
-
-                      <div className="absolute left-3 top-3 right-3 flex items-center justify-between gap-2 text-xs text-white">
-                        <span className="font-mono font-medium drop-shadow tabular-nums">
+                      <div className="absolute left-2.5 top-2.5 right-2.5 flex items-center justify-between gap-2 text-xs text-white">
+                        <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono font-medium tabular-nums">
                           {cam.name} ·{' '}
                           {feed.isLiveStream
                             ? streamActive
@@ -1140,11 +1136,11 @@ export function CamerasModule({
                                 : 'Conectando...'
                               : STREAM_LABELS[cam.streamMode]}
                         </span>
-                        <span className="font-mono tabular-nums drop-shadow">{clockText}</span>
+                        <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono tabular-nums">{clockText}</span>
                       </div>
 
-                      <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 text-xs text-slate-200">
-                        <span className="font-mono tabular-nums">
+                      <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 text-xs text-slate-100">
+                        <span className="rounded bg-black/55 px-1.5 py-0.5 font-mono tabular-nums">
                           {cam.resolution} · {cam.fps} fps
                           {cam.recording ? ' · REC' : ''}
                         </span>
@@ -1825,13 +1821,6 @@ export function CamerasModule({
                   }}
                   className="h-full w-full object-contain transition-transform duration-75"
                 />
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent px-5 py-3 flex items-center justify-between text-xs font-mono text-white">
-                  <span>{maskRtspUrlDisplay(fullscreenCam.rtspUrl)}</span>
-                  <span className="tabular-nums">
-                    {digitalZoom > 1 ? `ZOOM ${digitalZoom.toFixed(1)}× · ` : ''}
-                    {clockText}
-                  </span>
-                </div>
               </div>
 
               {showPtzDrawer && (
@@ -1852,6 +1841,14 @@ export function CamerasModule({
                   />
                 </div>
               )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 border-t border-slate-800 bg-slate-950 px-5 py-2 text-xs font-mono text-slate-300">
+              <span className="truncate">{maskRtspUrlDisplay(fullscreenCam.rtspUrl)}</span>
+              <span className="tabular-nums shrink-0">
+                {digitalZoom > 1 ? `ZOOM ${digitalZoom.toFixed(1)}× · ` : ''}
+                {clockText}
+              </span>
             </div>
           </div>
         </div>
