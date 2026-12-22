@@ -1,5 +1,13 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import type {CameraScanResult, HubState, RoutineRule} from '../types/hub';
+import type {
+  CameraScanResult,
+  HubState,
+  RecordingProbeResponse,
+  RecordingsListResponse,
+  RoutineRule,
+  StorageConfig,
+  StorageStatusResponse,
+} from '../types/hub';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -199,6 +207,9 @@ export function useHubConnection(customBaseUrl: string) {
       resolution: string;
       motionDetection: boolean;
       recording: boolean;
+      quotaGb?: number;
+      retentionDays?: number;
+      loopRecording?: boolean;
     }) => sendRest('new-camera', '/api/cameras', 'POST', payload),
     [sendRest],
   );
@@ -219,6 +230,163 @@ export function useHubConnection(customBaseUrl: string) {
     (subnet?: string): Promise<CameraScanResult> =>
       sendRest('scan-cameras', '/api/cameras/scan', 'POST', subnet ? {subnet} : {}),
     [sendRest],
+  );
+
+  const fetchStorageStatus = useCallback(async (): Promise<StorageStatusResponse> => {
+    const res = await fetch(buildHttpUrl('/api/storage/status'));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as StorageStatusResponse;
+  }, [buildHttpUrl]);
+
+  const updateStorageConfig = useCallback(
+    (payload: Partial<StorageConfig>): Promise<StorageStatusResponse> =>
+      sendRest('storage-config', '/api/storage/config', 'PATCH', payload),
+    [sendRest],
+  );
+
+  const updateCameraStorage = useCallback(
+    (
+      id: string,
+      payload: {quotaGb?: number; retentionDays?: number; loopRecording?: boolean},
+    ) => sendRest(`cam-storage-${id}`, `/api/cameras/${id}/storage`, 'PATCH', payload),
+    [sendRest],
+  );
+
+  const runStorageCleanup = useCallback(
+    () => sendRest('storage-cleanup', '/api/storage/cleanup', 'POST'),
+    [sendRest],
+  );
+
+  const purgeCameraRecordings = useCallback(
+    (id: string) => sendRest(`cam-purge-${id}`, `/api/cameras/${id}/recordings`, 'DELETE'),
+    [sendRest],
+  );
+
+  const fetchRecordings = useCallback(
+    async (filters?: {
+      cameraId?: string;
+      date?: string;
+      type?: string;
+      search?: string;
+    }): Promise<RecordingsListResponse> => {
+      const params = new URLSearchParams();
+      if (filters?.cameraId && filters.cameraId !== 'all') params.set('cameraId', filters.cameraId);
+      if (filters?.date && filters.date !== 'all') params.set('date', filters.date);
+      if (filters?.type && filters.type !== 'all') params.set('type', filters.type);
+      if (filters?.search?.trim()) params.set('search', filters.search.trim());
+      const qs = params.toString();
+      const res = await fetch(buildHttpUrl(`/api/recordings${qs ? `?${qs}` : ''}`));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return (await res.json()) as RecordingsListResponse;
+    },
+    [buildHttpUrl],
+  );
+
+  const probeRecording = useCallback(
+    async (cameraId: string, relPath: string): Promise<RecordingProbeResponse> => {
+      const params = new URLSearchParams({cameraId, path: relPath});
+      const res = await fetch(buildHttpUrl(`/api/recordings/probe?${params.toString()}`));
+      if (!res.ok) return {durationSeconds: null, width: null, height: null, codec: null};
+      return (await res.json()) as RecordingProbeResponse;
+    },
+    [buildHttpUrl],
+  );
+
+  const getRecordingStreamUrl = useCallback(
+    (cameraId: string, relPath: string): string => {
+      const params = new URLSearchParams({cameraId, path: relPath});
+      return buildHttpUrl(`/api/recordings/stream?${params.toString()}`);
+    },
+    [buildHttpUrl],
+  );
+
+  const getRecordingDownloadUrl = useCallback(
+    (cameraId: string, relPath: string): string => {
+      const params = new URLSearchParams({cameraId, path: relPath});
+      return buildHttpUrl(`/api/recordings/download?${params.toString()}`);
+    },
+    [buildHttpUrl],
+  );
+
+  const deleteRecordingFile = useCallback(
+    async (cameraId: string, relPath: string) => {
+      const params = new URLSearchParams({cameraId, path: relPath});
+      return sendRest(`rec-del-${cameraId}-${relPath}`, `/api/recordings/file?${params.toString()}`, 'DELETE');
+    },
+    [sendRest],
+  );
+
+  const triggerBlobDownload = async (res: Response, fallbackName: string): Promise<string> => {
+    if (!res.ok) {
+      let message = `Erro HTTP ${res.status}`;
+      try {
+        const errJson = (await res.json()) as {error?: string};
+        if (errJson.error) message = errJson.error;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new Error(message);
+    }
+    const disposition = res.headers.get('Content-Disposition') ?? '';
+    const match = /filename="?([^";]+)"?/i.exec(disposition);
+    const filename = match?.[1] ?? fallbackName;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return filename;
+  };
+
+  const downloadRecordingClip = useCallback(
+    async (payload: {
+      cameraId: string;
+      path: string;
+      startSeconds: number;
+      endSeconds: number;
+    }): Promise<string> => {
+      setBusy('rec-clip', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/recordings/clip'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        return await triggerBlobDownload(res, `${payload.cameraId}_trecho.mp4`);
+      } finally {
+        setBusy('rec-clip', false);
+      }
+    },
+    [buildHttpUrl],
+  );
+
+  const exportRecordingRange = useCallback(
+    async (payload: {
+      cameraId: string;
+      date: string;
+      startTime: string;
+      endTime: string;
+    }): Promise<string> => {
+      setBusy('rec-export-range', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/recordings/export-range'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        return await triggerBlobDownload(
+          res,
+          `${payload.cameraId}_${payload.date}_${payload.startTime.replace(':', 'h')}-${payload.endTime.replace(':', 'h')}.mp4`,
+        );
+      } finally {
+        setBusy('rec-export-range', false);
+      }
+    },
+    [buildHttpUrl],
   );
 
   const createRoutine = useCallback(
@@ -263,6 +431,18 @@ export function useHubConnection(customBaseUrl: string) {
     deleteCameraDevice,
     getSuggestedSubnet,
     scanCamerasOnLan,
+    fetchStorageStatus,
+    updateStorageConfig,
+    updateCameraStorage,
+    runStorageCleanup,
+    purgeCameraRecordings,
+    fetchRecordings,
+    probeRecording,
+    getRecordingStreamUrl,
+    getRecordingDownloadUrl,
+    deleteRecordingFile,
+    downloadRecordingClip,
+    exportRecordingRange,
     createRoutine,
     updateRoutine,
     deleteRoutine,

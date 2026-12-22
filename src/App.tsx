@@ -5,8 +5,10 @@ import {FastApiServerModule} from './components/FastApiServerModule';
 import {LightingModule} from './components/LightingModule';
 import {MediaModule} from './components/MediaModule';
 import {OverviewModule} from './components/OverviewModule';
+import {RecordingsModule} from './components/RecordingsModule';
 import {RoutinesModule} from './components/RoutinesModule';
 import {Sidebar} from './components/Sidebar';
+import {StorageModule} from './components/StorageModule';
 import {TopBar} from './components/TopBar';
 import {useHubConnection} from './hooks/useHubConnection';
 import type {NavSection} from './types/hub';
@@ -30,6 +32,8 @@ export default function App() {
   const [showAddClimateModal, setShowAddClimateModal] = useState(false);
   const [showAddLightingModal, setShowAddLightingModal] = useState(false);
   const [showAddCameraModal, setShowAddCameraModal] = useState(false);
+  const [showExportRangeModal, setShowExportRangeModal] = useState(false);
+  const [recordingsCameraFilter, setRecordingsCameraFilter] = useState<string>('all');
   const [showCreateRoutineModal, setShowCreateRoutineModal] = useState(false);
 
   const {
@@ -52,6 +56,18 @@ export default function App() {
     deleteCameraDevice,
     getSuggestedSubnet,
     scanCamerasOnLan,
+    fetchStorageStatus,
+    updateStorageConfig,
+    updateCameraStorage,
+    runStorageCleanup,
+    purgeCameraRecordings,
+    fetchRecordings,
+    probeRecording,
+    getRecordingStreamUrl,
+    getRecordingDownloadUrl,
+    deleteRecordingFile,
+    downloadRecordingClip,
+    exportRecordingRange,
     createRoutine,
     updateRoutine,
     deleteRoutine,
@@ -94,6 +110,19 @@ export default function App() {
         return {
           label: 'Nova Câmera',
           onClick: () => setShowAddCameraModal(true),
+        };
+      case 'recordings':
+        return {
+          label: 'Exportar Intervalo',
+          onClick: () => setShowExportRangeModal(true),
+        };
+      case 'storage':
+        return {
+          label: 'Ver Gravações',
+          onClick: () => {
+            setRecordingsCameraFilter('all');
+            setActiveSection('recordings');
+          },
         };
       case 'fastapi':
         return {
@@ -226,6 +255,43 @@ export default function App() {
                   onDeleteCamera={deleteCameraDevice}
                   onGetSuggestedSubnet={getSuggestedSubnet}
                   onScanNetwork={scanCamerasOnLan}
+                  onViewRecordings={(camId) => {
+                    setRecordingsCameraFilter(camId);
+                    setActiveSection('recordings');
+                  }}
+                />
+              )}
+
+              {activeSection === 'recordings' && (
+                <RecordingsModule
+                  cameras={state.cameras}
+                  busyIds={busyIds}
+                  initialCameraId={recordingsCameraFilter}
+                  showExportModal={showExportRangeModal}
+                  onOpenExportModal={() => setShowExportRangeModal(true)}
+                  onCloseExportModal={() => setShowExportRangeModal(false)}
+                  onFetchRecordings={fetchRecordings}
+                  onProbeRecording={probeRecording}
+                  onGetStreamUrl={getRecordingStreamUrl}
+                  onGetDownloadUrl={getRecordingDownloadUrl}
+                  onDeleteRecording={deleteRecordingFile}
+                  onDownloadClip={downloadRecordingClip}
+                  onExportRange={exportRecordingRange}
+                />
+              )}
+
+              {activeSection === 'storage' && (
+                <StorageModule
+                  busyIds={busyIds}
+                  onFetchStatus={fetchStorageStatus}
+                  onUpdateConfig={updateStorageConfig}
+                  onUpdateCameraStorage={updateCameraStorage}
+                  onRunCleanup={runStorageCleanup}
+                  onPurgeCameraRecordings={purgeCameraRecordings}
+                  onViewCameraRecordings={(camId) => {
+                    setRecordingsCameraFilter(camId);
+                    setActiveSection('recordings');
+                  }}
                 />
               )}
 

@@ -78,6 +78,79 @@ export interface CameraDevice {
   online: boolean;
   imageUrl: string;
   lastSnapshotAt: string;
+  quotaGb?: number;
+  retentionDays?: number;
+  loopRecording?: boolean;
+}
+
+export interface StorageConfig {
+  recordingsDir: string;
+  totalQuotaGb: number;
+  autoCleanup: boolean;
+  segmentMinutes: number;
+  cleanupIntervalMinutes: number;
+  lastCleanupAt: string | null;
+  lastFreedBytes: number;
+}
+
+export interface CameraStorageUsage {
+  cameraId: string;
+  name: string;
+  room: string;
+  recording: boolean;
+  quotaGb: number;
+  retentionDays: number;
+  loopRecording: boolean;
+  usedBytes: number;
+  fileCount: number;
+  oldestFileAt: string | null;
+}
+
+export interface StorageDiskStatus {
+  recordingsDir: string;
+  dirExists: boolean;
+  totalBytes: number;
+  freeBytes: number;
+  diskUsedBytes: number;
+  recordingsUsedBytes: number;
+  totalAllocatedGb: number;
+  perCamera: CameraStorageUsage[];
+}
+
+export interface StorageStatusResponse {
+  config: StorageConfig;
+  disk: StorageDiskStatus;
+}
+
+export interface RecordingItem {
+  id: string;
+  cameraId: string;
+  cameraName: string;
+  room: string;
+  fileName: string;
+  relativePath: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  dateKey: string;
+  extension: string;
+  isVideo: boolean;
+  isImage: boolean;
+}
+
+export interface RecordingsListResponse {
+  recordingsDir: string;
+  totalCount: number;
+  totalBytes: number;
+  dates: string[];
+  cameras: Array<{cameraId: string; name: string; room: string; fileCount: number}>;
+  items: RecordingItem[];
+}
+
+export interface RecordingProbeResponse {
+  durationSeconds: number | null;
+  width: number | null;
+  height: number | null;
+  codec: string | null;
 }
 
 export interface DiscoveredCamera {
@@ -124,6 +197,7 @@ export type HubModuleCategory =
   | 'Iluminação'
   | 'Mídia & TV'
   | 'Câmeras'
+  | 'Armazenamento'
   | 'Rotinas'
   | 'Servidor';
 
@@ -143,6 +217,7 @@ export interface HubState {
   cameras: CameraDevice[];
   routines: RoutineRule[];
   logs: HubLogEntry[];
+  storageConfig: StorageConfig;
   serverStartedAt: string;
 }
 
@@ -152,5 +227,7 @@ export type NavSection =
   | 'lighting'
   | 'media'
   | 'cameras'
+  | 'recordings'
+  | 'storage'
   | 'routines'
   | 'fastapi';

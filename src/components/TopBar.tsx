@@ -15,6 +15,8 @@ const SECTION_LABELS: Record<NavSection, string> = {
   lighting: 'Iluminação e Tomadas',
   media: 'Mídia & TV',
   cameras: 'Câmeras RTSP',
+  recordings: 'Gravações & Exportação',
+  storage: 'Armazenamento & Loop',
   routines: 'Motor de Rotinas',
   fastapi: 'Servidor Python FastAPI',
 };

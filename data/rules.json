@@ -1,0 +1,178 @@
+[
+  {
+    "id": "rotina-bom-dia",
+    "name": "Bom Dia & Café",
+    "description": "Liga tomada da cafeteira, acende cozinha e desliga ar da suíte às 07:00.",
+    "enabled": true,
+    "triggerType": "cron",
+    "cronTime": "07:00",
+    "days": [
+      "seg",
+      "ter",
+      "qua",
+      "qui",
+      "sex"
+    ],
+    "actions": [
+      {
+        "id": "act-1",
+        "module": "lighting",
+        "deviceId": "plug-cafe",
+        "deviceName": "Tomada Cafeteira",
+        "commandLabel": "Ligar tomada",
+        "payload": {
+          "power": true
+        }
+      },
+      {
+        "id": "act-2",
+        "module": "lighting",
+        "deviceId": "light-cozinha",
+        "deviceName": "Spots Bancada",
+        "commandLabel": "Acender iluminação",
+        "payload": {
+          "power": true
+        }
+      },
+      {
+        "id": "act-3",
+        "module": "climate",
+        "deviceId": "ac-quarto",
+        "deviceName": "Ar-Condicionado Suíte",
+        "commandLabel": "Desligar ar-condicionado",
+        "payload": {
+          "power": false
+        }
+      }
+    ],
+    "lastRunAt": null,
+    "runCount": 14
+  },
+  {
+    "id": "rotina-cinema",
+    "name": "Modo Cinema na Sala",
+    "description": "Reduz sanca para 20%, desliga painel principal, ajusta split para 22°C e liga TV.",
+    "enabled": true,
+    "triggerType": "manual",
+    "cronTime": "20:30",
+    "days": [
+      "sex",
+      "sab",
+      "dom"
+    ],
+    "actions": [
+      {
+        "id": "act-4",
+        "module": "lighting",
+        "deviceId": "light-sala-teto",
+        "deviceName": "Painel LED Principal",
+        "commandLabel": "Desligar teto",
+        "payload": {
+          "power": false
+        }
+      },
+      {
+        "id": "act-5",
+        "module": "lighting",
+        "deviceId": "light-sala-sanca",
+        "deviceName": "Fita LED Sanca",
+        "commandLabel": "Dimerizar 20%",
+        "payload": {
+          "power": true,
+          "brightness": 20,
+          "colorTemp": 2700
+        }
+      },
+      {
+        "id": "act-6",
+        "module": "climate",
+        "deviceId": "ac-sala",
+        "deviceName": "Split Sala Inverter",
+        "commandLabel": "Ajustar 22°C",
+        "payload": {
+          "power": true,
+          "targetTemp": 22,
+          "mode": "cool"
+        }
+      },
+      {
+        "id": "act-7",
+        "module": "media",
+        "deviceId": "tv-sala",
+        "deviceName": "LG OLED 55\" Sala",
+        "commandLabel": "Ligar TV em Netflix",
+        "payload": {
+          "power": true,
+          "activeApp": "Netflix"
+        }
+      }
+    ],
+    "lastRunAt": null,
+    "runCount": 6
+  },
+  {
+    "id": "rotina-boa-noite",
+    "name": "Boa Noite Automático",
+    "description": "Apaga luzes da sala e varanda, desliga TV e liga ar-condicionado da suíte em 21°C.",
+    "enabled": true,
+    "triggerType": "cron",
+    "cronTime": "23:15",
+    "days": [
+      "dom",
+      "seg",
+      "ter",
+      "qua",
+      "qui",
+      "sex",
+      "sab"
+    ],
+    "actions": [
+      {
+        "id": "act-8",
+        "module": "lighting",
+        "deviceId": "light-sala-teto",
+        "deviceName": "Painel LED Principal",
+        "commandLabel": "Desligar teto",
+        "payload": {
+          "power": false
+        }
+      },
+      {
+        "id": "act-9",
+        "module": "lighting",
+        "deviceId": "light-varanda",
+        "deviceName": "Arandela Varanda",
+        "commandLabel": "Desligar varanda",
+        "payload": {
+          "power": false
+        }
+      },
+      {
+        "id": "act-10",
+        "module": "media",
+        "deviceId": "tv-sala",
+        "deviceName": "LG OLED 55\" Sala",
+        "commandLabel": "Desligar TV",
+        "payload": {
+          "power": false,
+          "playing": false
+        }
+      },
+      {
+        "id": "act-11",
+        "module": "climate",
+        "deviceId": "ac-quarto",
+        "deviceName": "Ar-Condicionado Suíte",
+        "commandLabel": "Ligar em 21°C",
+        "payload": {
+          "power": true,
+          "targetTemp": 21,
+          "mode": "cool",
+          "fanSpeed": "low"
+        }
+      }
+    ],
+    "lastRunAt": null,
+    "runCount": 28
+  }
+]

@@ -1,4 +1,4 @@
-import {execFile} from 'child_process';
+import {execFile, spawn, type ChildProcess} from 'child_process';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -9,13 +9,18 @@ import {fileURLToPath} from 'url';
 import {WebSocket, WebSocketServer} from 'ws';
 import type {
   CameraDevice,
+  CameraStorageUsage,
   ClimateDevice,
   HubLogEntry,
   HubModuleCategory,
   HubState,
   LightingDevice,
   MediaDevice,
+  RecordingItem,
+  RecordingProbeResponse,
   RoutineRule,
+  StorageConfig,
+  StorageDiskStatus,
 } from './src/types/hub.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -24,11 +29,603 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const STREAMS_DIR = path.resolve(__dirname, 'streams');
+const DEFAULT_RECORDINGS_DIR = path.resolve(__dirname, 'recordings');
 const STATE_FILE = path.join(DATA_DIR, 'hub_state.json');
 const RULES_FILE = path.join(DATA_DIR, 'rules.json');
+const BYTES_PER_GB = 1024 ** 3;
+const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.ts', '.avi', '.mov']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg']);
+const RECORDING_EXTS = new Set([...VIDEO_EXTS, ...IMAGE_EXTS]);
+const MIME_TYPES: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.mkv': 'video/x-matroska',
+  '.ts': 'video/mp2t',
+  '.avi': 'video/x-msvideo',
+  '.mov': 'video/quicktime',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+};
+const FORBIDDEN_RECORDING_DIRS = new Set(['/', '/etc', '/usr', '/bin', '/sbin', '/var', '/boot', '/lib', '/proc', '/sys', '/dev', '/home', '/root']);
 
 if (!fs.existsSync(STREAMS_DIR)) {
   fs.mkdirSync(STREAMS_DIR, {recursive: true});
+}
+if (!fs.existsSync(DEFAULT_RECORDINGS_DIR)) {
+  fs.mkdirSync(DEFAULT_RECORDINGS_DIR, {recursive: true});
+}
+
+function createDefaultStorageConfig(): StorageConfig {
+  return {
+    recordingsDir: DEFAULT_RECORDINGS_DIR,
+    totalQuotaGb: 120,
+    autoCleanup: true,
+    segmentMinutes: 15,
+    cleanupIntervalMinutes: 5,
+    lastCleanupAt: null,
+    lastFreedBytes: 0,
+  };
+}
+
+function safeCameraFolderName(id: string): string {
+  return id.replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+interface RecordingFileInfo {
+  fullPath: string;
+  size: number;
+  mtimeMs: number;
+  cameraId: string;
+}
+
+function collectRecordingFiles(dir: string, cameraId: string): RecordingFileInfo[] {
+  const results: RecordingFileInfo[] = [];
+  if (!fs.existsSync(dir)) return results;
+  let entries: fs.Dirent[] = [];
+  try {
+    entries = fs.readdirSync(dir, {withFileTypes: true});
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectRecordingFiles(fullPath, cameraId));
+    } else if (entry.isFile()) {
+      const ext = path.extname(entry.name).toLowerCase();
+      if (!RECORDING_EXTS.has(ext)) continue;
+      try {
+        const stat = fs.statSync(fullPath);
+        results.push({fullPath, size: stat.size, mtimeMs: stat.mtimeMs, cameraId});
+      } catch {
+        // ignore unreadable file
+      }
+    }
+  }
+  return results;
+}
+
+function getStorageDiskStatus(): StorageDiskStatus {
+  const cfg = hubState.storageConfig;
+  const resolvedDir = path.resolve(cfg.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const dirExists = fs.existsSync(resolvedDir);
+
+  let totalBytes = 0;
+  let freeBytes = 0;
+  let diskUsedBytes = 0;
+  const statTarget = dirExists ? resolvedDir : __dirname;
+  try {
+    const stats = fs.statfsSync(statTarget);
+    totalBytes = Number(stats.blocks) * Number(stats.bsize);
+    freeBytes = Number(stats.bavail) * Number(stats.bsize);
+    diskUsedBytes = Math.max(0, totalBytes - freeBytes);
+  } catch {
+    // ignore statfs failure on virtual filesystems
+  }
+
+  let recordingsUsedBytes = 0;
+  let totalAllocatedGb = 0;
+  const perCamera: CameraStorageUsage[] = hubState.cameras.map((cam) => {
+    const safeId = safeCameraFolderName(cam.id);
+    const camDir = path.join(resolvedDir, safeId);
+    const files = collectRecordingFiles(camDir, cam.id);
+    const usedBytes = files.reduce((sum, f) => sum + f.size, 0);
+    const oldest = files.length > 0 ? Math.min(...files.map((f) => f.mtimeMs)) : null;
+    const quotaGb = Number(cam.quotaGb ?? 20);
+    const retentionDays = Number(cam.retentionDays ?? 7);
+    const loopRecording = cam.loopRecording !== false;
+
+    recordingsUsedBytes += usedBytes;
+    totalAllocatedGb += quotaGb;
+
+    return {
+      cameraId: cam.id,
+      name: cam.name,
+      room: cam.room,
+      recording: cam.recording,
+      quotaGb,
+      retentionDays,
+      loopRecording,
+      usedBytes,
+      fileCount: files.length,
+      oldestFileAt: oldest ? new Date(oldest).toISOString() : null,
+    };
+  });
+
+  return {
+    recordingsDir: resolvedDir,
+    dirExists,
+    totalBytes,
+    freeBytes,
+    diskUsedBytes,
+    recordingsUsedBytes,
+    totalAllocatedGb: Number(totalAllocatedGb.toFixed(1)),
+    perCamera,
+  };
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes >= BYTES_PER_GB) return `${(bytes / BYTES_PER_GB).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
+}
+
+function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
+  freedBytes: number;
+  deletedFiles: number;
+  status: StorageDiskStatus;
+} {
+  const cfg = hubState.storageConfig;
+  const resolvedDir = path.resolve(cfg.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const nowMs = Date.now();
+  let freedBytes = 0;
+  let deletedFiles = 0;
+
+  const deleteFileSafe = (file: RecordingFileInfo): boolean => {
+    const normFile = path.resolve(file.fullPath);
+    if (!normFile.startsWith(resolvedDir + path.sep)) return false;
+    try {
+      fs.unlinkSync(normFile);
+      freedBytes += file.size;
+      deletedFiles += 1;
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const remainingLoopFiles: RecordingFileInfo[] = [];
+  let totalUsedBytes = 0;
+
+  // 1. Per-camera retention days and individual loop quota (FIFO oldest-first)
+  for (const cam of hubState.cameras) {
+    const safeId = safeCameraFolderName(cam.id);
+    const camDir = path.join(resolvedDir, safeId);
+    const files = collectRecordingFiles(camDir, cam.id).sort((a, b) => a.mtimeMs - b.mtimeMs);
+    let camUsed = files.reduce((sum, f) => sum + f.size, 0);
+    const quotaBytes = Math.max(1, Number(cam.quotaGb ?? 20)) * BYTES_PER_GB;
+    const retentionMs = Math.max(1, Number(cam.retentionDays ?? 7)) * 86400 * 1000;
+    const loopEnabled = cam.loopRecording !== false;
+
+    for (const file of files) {
+      const expired = loopEnabled && nowMs - file.mtimeMs > retentionMs;
+      const overQuota = loopEnabled && camUsed > quotaBytes;
+      if (expired || overQuota) {
+        if (deleteFileSafe(file)) {
+          camUsed -= file.size;
+          continue;
+        }
+      }
+      if (loopEnabled) {
+        remainingLoopFiles.push(file);
+      }
+    }
+    totalUsedBytes += Math.max(0, camUsed);
+  }
+
+  // 2. Global loop quota across all cameras with loop enabled
+  const globalQuotaBytes = Math.max(1, Number(cfg.totalQuotaGb || 120)) * BYTES_PER_GB;
+  if (totalUsedBytes > globalQuotaBytes) {
+    remainingLoopFiles.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const file of remainingLoopFiles) {
+      if (totalUsedBytes <= globalQuotaBytes) break;
+      if (deleteFileSafe(file)) {
+        totalUsedBytes -= file.size;
+      }
+    }
+  }
+
+  cfg.lastCleanupAt = nowIso();
+  cfg.lastFreedBytes = freedBytes;
+
+  if (trigger === 'manual' || deletedFiles > 0) {
+    const log = appendLog(
+      'Armazenamento',
+      trigger === 'manual' ? 'Loop Manual' : 'Loop Automático',
+      `Limpeza FIFO concluída: ${deletedFiles} arquivo(s) removido(s) (${formatBytes(freedBytes)})`,
+      `${resolvedDir} · cota global ${cfg.totalQuotaGb} GB`,
+    );
+    broadcastStateUpdate(log);
+  } else {
+    saveState(hubState);
+  }
+
+  return {freedBytes, deletedFiles, status: getStorageDiskStatus()};
+}
+
+function formatDateKey(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function sanitizeDownloadFilename(name: string): string {
+  return name.replace(/[^a-zA-Z0-9._-]/g, '_').replace(/_{2,}/g, '_').slice(0, 140) || 'gravacao.mp4';
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore cleanup failure
+  }
+}
+
+function resolveSafeRecordingPath(
+  cameraId: string,
+  relativePath: string,
+): {fullPath: string; camDir: string; safeId: string; ext: string; fileName: string} | null {
+  const safeId = safeCameraFolderName(cameraId);
+  if (!safeId || !relativePath || relativePath.includes('\0')) return null;
+  if (path.isAbsolute(relativePath)) return null;
+
+  const baseDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const camDir = path.resolve(baseDir, safeId);
+  if (!camDir.startsWith(baseDir + path.sep)) return null;
+
+  const fullPath = path.resolve(camDir, relativePath);
+  if (!fullPath.startsWith(camDir + path.sep)) return null;
+
+  const ext = path.extname(fullPath).toLowerCase();
+  if (!RECORDING_EXTS.has(ext)) return null;
+
+  try {
+    const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) return null;
+  } catch {
+    return null;
+  }
+
+  return {fullPath, camDir, safeId, ext, fileName: path.basename(fullPath)};
+}
+
+function probeMediaFile(fullPath: string): Promise<RecordingProbeResponse> {
+  return new Promise((resolve) => {
+    execFile(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-print_format',
+        'json',
+        '-show_entries',
+        'format=duration:stream=codec_name,codec_type,width,height',
+        fullPath,
+      ],
+      {timeout: 6000},
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve({durationSeconds: null, width: null, height: null, codec: null});
+          return;
+        }
+        try {
+          const parsed = JSON.parse(stdout) as {
+            format?: {duration?: string};
+            streams?: Array<{codec_type?: string; codec_name?: string; width?: number; height?: number}>;
+          };
+          const rawDur = Number(parsed.format?.duration);
+          const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+          resolve({
+            durationSeconds: Number.isFinite(rawDur) && rawDur > 0 ? Number(rawDur.toFixed(2)) : null,
+            width: typeof videoStream?.width === 'number' ? videoStream.width : null,
+            height: typeof videoStream?.height === 'number' ? videoStream.height : null,
+            codec: typeof videoStream?.codec_name === 'string' ? videoStream.codec_name : null,
+          });
+        } catch {
+          resolve({durationSeconds: null, width: null, height: null, codec: null});
+        }
+      },
+    );
+  });
+}
+
+function runFfmpegExec(args: string[], timeoutMs = 120000): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile('ffmpeg', args, {timeout: timeoutMs}, (err, _stdout, stderr) => {
+      if (err) {
+        reject(new Error(stderr?.trim().split('\n').pop() || err.message));
+        return;
+      }
+      resolve();
+    });
+  });
+}
+
+async function createTrimmedClip(
+  inputPath: string,
+  outputPath: string,
+  startSeconds: number,
+  durationSeconds: number,
+): Promise<void> {
+  const startArg = startSeconds.toFixed(2);
+  const durArg = durationSeconds.toFixed(2);
+  try {
+    await runFfmpegExec([
+      '-y',
+      '-ss',
+      startArg,
+      '-i',
+      inputPath,
+      '-t',
+      durArg,
+      '-c',
+      'copy',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ]);
+  } catch {
+    await runFfmpegExec([
+      '-y',
+      '-ss',
+      startArg,
+      '-i',
+      inputPath,
+      '-t',
+      durArg,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '24',
+      '-c:a',
+      'aac',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ]);
+  }
+}
+
+async function createConcatenatedClip(
+  segmentPaths: string[],
+  listFilePath: string,
+  outputPath: string,
+  trimStartSeconds: number | null,
+  trimDurationSeconds: number | null,
+): Promise<void> {
+  const lines = segmentPaths.map((p) => `file '${p.replace(/'/g, "'\\''")}'`);
+  fs.writeFileSync(listFilePath, lines.join('\n'), 'utf-8');
+
+  const trimArgs: string[] = [];
+  if (trimStartSeconds !== null && trimStartSeconds > 0) {
+    trimArgs.push('-ss', trimStartSeconds.toFixed(2));
+  }
+  if (trimDurationSeconds !== null && trimDurationSeconds > 0) {
+    trimArgs.push('-t', trimDurationSeconds.toFixed(2));
+  }
+
+  try {
+    await runFfmpegExec([
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      listFilePath,
+      ...trimArgs,
+      '-c',
+      'copy',
+      '-avoid_negative_ts',
+      'make_zero',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ]);
+  } catch {
+    await runFfmpegExec([
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      listFilePath,
+      ...trimArgs,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '24',
+      '-c:a',
+      'aac',
+      '-movflags',
+      '+faststart',
+      outputPath,
+    ]);
+  }
+}
+
+function listAllRecordings(filters?: {
+  cameraId?: string;
+  date?: string;
+  type?: string;
+  search?: string;
+}): {
+  recordingsDir: string;
+  totalCount: number;
+  totalBytes: number;
+  dates: string[];
+  cameras: Array<{cameraId: string; name: string; room: string; fileCount: number}>;
+  items: RecordingItem[];
+} {
+  const resolvedDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const dateSet = new Set<string>();
+  const camCounts: Array<{cameraId: string; name: string; room: string; fileCount: number}> = [];
+  const allItems: Array<RecordingItem & {mtimeMs: number}> = [];
+
+  for (const cam of hubState.cameras) {
+    const safeId = safeCameraFolderName(cam.id);
+    const camDir = path.join(resolvedDir, safeId);
+    const files = collectRecordingFiles(camDir, cam.id);
+    camCounts.push({
+      cameraId: cam.id,
+      name: cam.name,
+      room: cam.room,
+      fileCount: files.length,
+    });
+
+    for (const file of files) {
+      const ext = path.extname(file.fullPath).toLowerCase();
+      const relPath = path.relative(camDir, file.fullPath).split(path.sep).join('/');
+      const fileName = path.basename(file.fullPath);
+      const dateKey = formatDateKey(file.mtimeMs);
+      dateSet.add(dateKey);
+
+      allItems.push({
+        id: `${cam.id}::${relPath}`,
+        cameraId: cam.id,
+        cameraName: cam.name,
+        room: cam.room,
+        fileName,
+        relativePath: relPath,
+        sizeBytes: file.size,
+        modifiedAt: new Date(file.mtimeMs).toISOString(),
+        dateKey,
+        extension: ext,
+        isVideo: VIDEO_EXTS.has(ext),
+        isImage: IMAGE_EXTS.has(ext),
+        mtimeMs: file.mtimeMs,
+      });
+    }
+  }
+
+  const searchLower = filters?.search?.trim().toLowerCase() ?? '';
+  const filtered = allItems
+    .filter((item) => {
+      if (filters?.cameraId && filters.cameraId !== 'all' && item.cameraId !== filters.cameraId) {
+        return false;
+      }
+      if (filters?.date && filters.date !== 'all' && item.dateKey !== filters.date) {
+        return false;
+      }
+      if (filters?.type === 'video' && !item.isVideo) return false;
+      if (filters?.type === 'image' && !item.isImage) return false;
+      if (
+        searchLower &&
+        !item.fileName.toLowerCase().includes(searchLower) &&
+        !item.cameraName.toLowerCase().includes(searchLower) &&
+        !item.relativePath.toLowerCase().includes(searchLower)
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  const totalBytes = filtered.reduce((sum, item) => sum + item.sizeBytes, 0);
+  const items: RecordingItem[] = filtered.map(({mtimeMs: _mtime, ...rest}) => rest);
+
+  return {
+    recordingsDir: resolvedDir,
+    totalCount: items.length,
+    totalBytes,
+    dates: Array.from(dateSet).sort((a, b) => b.localeCompare(a)),
+    cameras: camCounts,
+    items,
+  };
+}
+
+// Gerenciador leve de gravação contínua em segmentos via FFmpeg (somente para URLs RTSP reais)
+const activeRecorders = new Map<string, ChildProcess>();
+
+function stopCameraRecorder(camId: string): void {
+  const proc = activeRecorders.get(camId);
+  if (proc) {
+    activeRecorders.delete(camId);
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function stopAllRecorders(): void {
+  for (const camId of Array.from(activeRecorders.keys())) {
+    stopCameraRecorder(camId);
+  }
+}
+
+function syncCameraRecorder(cam: CameraDevice): void {
+  const shouldRecord = cam.recording && isValidRtspUrl(cam.rtspUrl) && !cam.rtspUrl.includes('****');
+  if (!shouldRecord) {
+    stopCameraRecorder(cam.id);
+    return;
+  }
+  if (activeRecorders.has(cam.id)) return;
+
+  const baseDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const camDir = path.join(baseDir, safeCameraFolderName(cam.id));
+  if (!fs.existsSync(camDir)) {
+    fs.mkdirSync(camDir, {recursive: true});
+  }
+  const segSeconds = Math.max(60, Math.min(7200, (hubState.storageConfig.segmentMinutes || 15) * 60));
+  const outputPattern = path.join(camDir, '%Y-%m-%d_%H-%M-%S.mp4');
+
+  const proc = spawn(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-rtsp_transport',
+      'tcp',
+      '-i',
+      cam.rtspUrl,
+      '-c',
+      'copy',
+      '-f',
+      'segment',
+      '-segment_time',
+      String(segSeconds),
+      '-reset_timestamps',
+      '1',
+      '-strftime',
+      '1',
+      outputPattern,
+    ],
+    {stdio: 'ignore'},
+  );
+
+  activeRecorders.set(cam.id, proc);
+  proc.on('exit', () => {
+    if (activeRecorders.get(cam.id) === proc) {
+      activeRecorders.delete(cam.id);
+    }
+  });
+  proc.on('error', () => {
+    if (activeRecorders.get(cam.id) === proc) {
+      activeRecorders.delete(cam.id);
+    }
+  });
 }
 
 function isValidRtspUrl(raw: string): boolean {
@@ -368,6 +965,9 @@ function createInitialState(): HubState {
       online: true,
       imageUrl: '/src/assets/images/cam_entrada_garagem_1797552185555.jpg',
       lastSnapshotAt: ts,
+      quotaGb: 50,
+      retentionDays: 10,
+      loopRecording: true,
     },
     {
       id: 'cam-sala',
@@ -383,6 +983,9 @@ function createInitialState(): HubState {
       online: true,
       imageUrl: '/src/assets/images/cam_sala_estar_1797552185953.jpg',
       lastSnapshotAt: ts,
+      quotaGb: 25,
+      retentionDays: 5,
+      loopRecording: true,
     },
     {
       id: 'cam-varanda',
@@ -398,6 +1001,9 @@ function createInitialState(): HubState {
       online: true,
       imageUrl: '/src/assets/images/cam_varanda_gourmet_1797552186206.jpg',
       lastSnapshotAt: ts,
+      quotaGb: 45,
+      retentionDays: 7,
+      loopRecording: true,
     },
   ];
 
@@ -557,6 +1163,7 @@ function createInitialState(): HubState {
     cameras,
     routines,
     logs,
+    storageConfig: createDefaultStorageConfig(),
     serverStartedAt: ts,
   };
 }
@@ -574,6 +1181,16 @@ function loadState(): HubState {
       const raw = fs.readFileSync(STATE_FILE, 'utf-8');
       const parsed = JSON.parse(raw) as HubState;
       if (parsed && Array.isArray(parsed.climate) && Array.isArray(parsed.routines)) {
+        // Migrate older hub_state.json files missing storageConfig or camera quotas
+        if (!parsed.storageConfig) {
+          parsed.storageConfig = createDefaultStorageConfig();
+        }
+        parsed.cameras = (parsed.cameras ?? []).map((cam) => ({
+          ...cam,
+          quotaGb: typeof cam.quotaGb === 'number' ? cam.quotaGb : 20,
+          retentionDays: typeof cam.retentionDays === 'number' ? cam.retentionDays : 7,
+          loopRecording: typeof cam.loopRecording === 'boolean' ? cam.loopRecording : true,
+        }));
         return parsed;
       }
     } catch {
@@ -977,6 +1594,7 @@ async function startServer(): Promise<void> {
       `Câmera ${cam.name} atualizada (${cam.streamMode.toUpperCase()})`,
       cam.rtspUrl,
     );
+    syncCameraRecorder(cam);
     broadcastStateUpdate(log);
     res.json(cam);
   });
@@ -1091,12 +1709,433 @@ async function startServer(): Promise<void> {
       online: true,
       imageUrl,
       lastSnapshotAt: nowIso(),
+      quotaGb: Math.max(1, Number(body.quotaGb) || 20),
+      retentionDays: Math.max(1, Number(body.retentionDays) || 7),
+      loopRecording: body.loopRecording !== false,
     };
 
+    const camDir = path.join(path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR), safeCameraFolderName(id));
+    if (!fs.existsSync(camDir)) {
+      fs.mkdirSync(camDir, {recursive: true});
+    }
+
     hubState.cameras.push(cam);
+    syncCameraRecorder(cam);
     const log = appendLog('Câmeras', streamMode.toUpperCase(), `Nova câmera "${name}" cadastrada`, rtspUrl);
     broadcastStateUpdate(log);
     res.status(201).json(cam);
+  });
+
+  // Storage & loop recording quota routes
+  app.get('/api/storage/status', (_req, res) => {
+    res.json({
+      config: hubState.storageConfig,
+      disk: getStorageDiskStatus(),
+    });
+  });
+
+  app.patch('/api/storage/config', (req, res) => {
+    const body = req.body ?? {};
+    const cfg = hubState.storageConfig;
+
+    if (typeof body.recordingsDir === 'string' && body.recordingsDir.trim()) {
+      const candidate = path.resolve(body.recordingsDir.trim());
+      if (FORBIDDEN_RECORDING_DIRS.has(candidate)) {
+        res.status(400).json({error: 'Diretório não permitido para gravações'});
+        return;
+      }
+      try {
+        if (!fs.existsSync(candidate)) {
+          fs.mkdirSync(candidate, {recursive: true});
+        }
+        cfg.recordingsDir = candidate;
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? `Falha ao criar/acessar diretório: ${err.message}` : 'Diretório inválido',
+        });
+        return;
+      }
+    }
+
+    if (typeof body.totalQuotaGb === 'number' && Number.isFinite(body.totalQuotaGb)) {
+      cfg.totalQuotaGb = Math.max(1, Math.min(10000, Math.round(body.totalQuotaGb)));
+    }
+    if (typeof body.autoCleanup === 'boolean') {
+      cfg.autoCleanup = body.autoCleanup;
+    }
+    if (typeof body.segmentMinutes === 'number' && Number.isFinite(body.segmentMinutes)) {
+      cfg.segmentMinutes = Math.max(1, Math.min(120, Math.round(body.segmentMinutes)));
+    }
+    if (typeof body.cleanupIntervalMinutes === 'number' && Number.isFinite(body.cleanupIntervalMinutes)) {
+      cfg.cleanupIntervalMinutes = Math.max(1, Math.min(1440, Math.round(body.cleanupIntervalMinutes)));
+    }
+
+    const log = appendLog(
+      'Armazenamento',
+      'Cota Global',
+      `Armazenamento atualizado: cota ${cfg.totalQuotaGb} GB · segmentos ${cfg.segmentMinutes} min`,
+      `${cfg.recordingsDir} · loop=${cfg.autoCleanup ? 'auto' : 'manual'}`,
+    );
+    broadcastStateUpdate(log);
+    res.json({config: cfg, disk: getStorageDiskStatus()});
+  });
+
+  app.patch('/api/cameras/:id/storage', (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const body = req.body ?? {};
+    if (typeof body.quotaGb === 'number' && Number.isFinite(body.quotaGb)) {
+      cam.quotaGb = Math.max(1, Math.min(5000, Number(body.quotaGb.toFixed(1))));
+    }
+    if (typeof body.retentionDays === 'number' && Number.isFinite(body.retentionDays)) {
+      cam.retentionDays = Math.max(1, Math.min(365, Math.round(body.retentionDays)));
+    }
+    if (typeof body.loopRecording === 'boolean') {
+      cam.loopRecording = body.loopRecording;
+    }
+
+    const log = appendLog(
+      'Armazenamento',
+      'Cota Câmera',
+      `${cam.name}: ${cam.quotaGb} GB · ${cam.retentionDays} dia(s) · loop ${cam.loopRecording ? 'ativo' : 'pausado'}`,
+      cam.id,
+    );
+    broadcastStateUpdate(log);
+    res.json({camera: cam, disk: getStorageDiskStatus()});
+  });
+
+  app.post('/api/storage/cleanup', (_req, res) => {
+    const result = enforceStorageQuotas('manual');
+    res.json(result);
+  });
+
+  app.delete('/api/cameras/:id/recordings', (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const resolvedDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+    const camDir = path.join(resolvedDir, safeCameraFolderName(cam.id));
+    const files = collectRecordingFiles(camDir, cam.id);
+    let freedBytes = 0;
+    let deletedFiles = 0;
+    for (const file of files) {
+      const norm = path.resolve(file.fullPath);
+      if (!norm.startsWith(resolvedDir + path.sep)) continue;
+      try {
+        fs.unlinkSync(norm);
+        freedBytes += file.size;
+        deletedFiles += 1;
+      } catch {
+        // ignore
+      }
+    }
+    const log = appendLog(
+      'Armazenamento',
+      'Limpeza Manual',
+      `Gravações de ${cam.name} removidas: ${deletedFiles} arquivo(s) (${formatBytes(freedBytes)})`,
+      camDir,
+    );
+    broadcastStateUpdate(log);
+    res.json({deletedFiles, freedBytes, disk: getStorageDiskStatus()});
+  });
+
+  // Recordings browsing, streaming (Range), clip trimming and range export routes
+  app.get('/api/recordings', (req, res) => {
+    const cameraId = typeof req.query.cameraId === 'string' ? req.query.cameraId : undefined;
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const type = typeof req.query.type === 'string' ? req.query.type : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    res.json(listAllRecordings({cameraId, date, type, search}));
+  });
+
+  app.get('/api/recordings/probe', async (req, res) => {
+    const cameraId = String(req.query.cameraId || '');
+    const relPath = String(req.query.path || '');
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).json({error: 'Arquivo de gravação não encontrado'});
+      return;
+    }
+    if (!VIDEO_EXTS.has(resolved.ext)) {
+      res.json({durationSeconds: null, width: null, height: null, codec: null});
+      return;
+    }
+    const info = await probeMediaFile(resolved.fullPath);
+    res.json(info);
+  });
+
+  app.get('/api/recordings/stream', (req, res) => {
+    const cameraId = String(req.query.cameraId || '');
+    const relPath = String(req.query.path || '');
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).json({error: 'Arquivo de gravação não encontrado'});
+      return;
+    }
+
+    const stat = fs.statSync(resolved.fullPath);
+    const fileSize = stat.size;
+    const contentType = MIME_TYPES[resolved.ext] || 'application/octet-stream';
+    const range = req.headers.range;
+
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), fileSize - 1) : fileSize - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= fileSize) {
+        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+        return;
+      }
+      res.writeHead(206, {
+        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+        'Accept-Ranges': 'bytes',
+        'Content-Length': end - start + 1,
+        'Content-Type': contentType,
+      });
+      fs.createReadStream(resolved.fullPath, {start, end}).pipe(res);
+    } else {
+      res.writeHead(200, {
+        'Content-Length': fileSize,
+        'Accept-Ranges': 'bytes',
+        'Content-Type': contentType,
+      });
+      fs.createReadStream(resolved.fullPath).pipe(res);
+    }
+  });
+
+  app.get('/api/recordings/download', (req, res) => {
+    const cameraId = String(req.query.cameraId || '');
+    const relPath = String(req.query.path || '');
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).json({error: 'Arquivo de gravação não encontrado'});
+      return;
+    }
+    const downloadName = sanitizeDownloadFilename(`${resolved.safeId}_${resolved.fileName}`);
+    const contentType = MIME_TYPES[resolved.ext] || 'application/octet-stream';
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+    res.sendFile(resolved.fullPath);
+  });
+
+  app.post('/api/recordings/clip', async (req, res) => {
+    const body = req.body ?? {};
+    const cameraId = String(body.cameraId || '');
+    const relPath = String(body.path || '');
+    const startSeconds = Number(body.startSeconds);
+    const endSeconds = Number(body.endSeconds);
+
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).json({error: 'Arquivo de gravação não encontrado'});
+      return;
+    }
+    if (!VIDEO_EXTS.has(resolved.ext)) {
+      res.status(400).json({error: 'Apenas arquivos de vídeo podem ser recortados'});
+      return;
+    }
+    if (!Number.isFinite(startSeconds) || !Number.isFinite(endSeconds) || startSeconds < 0 || endSeconds <= startSeconds) {
+      res.status(400).json({error: 'Intervalo inválido. Defina início menor que o fim.'});
+      return;
+    }
+
+    const durationSeconds = endSeconds - startSeconds;
+    if (durationSeconds > 3600) {
+      res.status(400).json({error: 'O trecho máximo por exportação é de 60 minutos'});
+      return;
+    }
+
+    const tempOut = path.join(os.tmpdir(), `domushub-clip-${Date.now()}-${Math.random().toString(36).slice(2, 7)}.mp4`);
+    try {
+      await createTrimmedClip(resolved.fullPath, tempOut, startSeconds, durationSeconds);
+      const baseName = path.basename(resolved.fileName, resolved.ext);
+      const downloadName = sanitizeDownloadFilename(
+        `${resolved.safeId}_${baseName}_${Math.floor(startSeconds)}s-${Math.ceil(endSeconds)}s.mp4`,
+      );
+      const cam = hubState.cameras.find((c) => c.id === cameraId);
+      const log = appendLog(
+        'Armazenamento',
+        'Exportação Clipe',
+        `Trecho recortado de ${cam?.name ?? cameraId}: ${Math.floor(startSeconds)}s–${Math.ceil(endSeconds)}s`,
+        relPath,
+      );
+      broadcastStateUpdate(log);
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      const stream = fs.createReadStream(tempOut);
+      const cleanup = () => safeUnlink(tempOut);
+      res.on('finish', cleanup);
+      res.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).json({error: 'Erro ao enviar o clipe'});
+      });
+      stream.pipe(res);
+    } catch (err) {
+      safeUnlink(tempOut);
+      res.status(500).json({
+        error: err instanceof Error ? `Falha ao recortar vídeo: ${err.message}` : 'Falha ao recortar vídeo',
+      });
+    }
+  });
+
+  app.post('/api/recordings/export-range', async (req, res) => {
+    const body = req.body ?? {};
+    const cameraId = String(body.cameraId || '');
+    const date = String(body.date || '');
+    const startTime = String(body.startTime || '');
+    const endTime = String(body.endTime || '');
+
+    const cam = hubState.cameras.find((c) => c.id === cameraId);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime)) {
+      res.status(400).json({error: 'Informe data (AAAA-MM-DD) e horários (HH:MM) válidos'});
+      return;
+    }
+
+    const [y, m, d] = date.split('-').map(Number);
+    const [sh, sm] = startTime.split(':').map(Number);
+    const [eh, em] = endTime.split(':').map(Number);
+    const rangeStartMs = new Date(y, m - 1, d, sh, sm, 0, 0).getTime();
+    const rangeEndMs = new Date(y, m - 1, d, eh, em, 59, 999).getTime();
+
+    if (!Number.isFinite(rangeStartMs) || !Number.isFinite(rangeEndMs) || rangeEndMs <= rangeStartMs) {
+      res.status(400).json({error: 'O horário final deve ser posterior ao inicial'});
+      return;
+    }
+    if (rangeEndMs - rangeStartMs > 2 * 3600 * 1000) {
+      res.status(400).json({error: 'O intervalo máximo por exportação é de 2 horas'});
+      return;
+    }
+
+    const resolvedDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+    const camDir = path.join(resolvedDir, safeCameraFolderName(cam.id));
+    const fallbackDurMs = Math.max(60, (hubState.storageConfig.segmentMinutes || 15) * 60) * 1000;
+
+    const candidates = collectRecordingFiles(camDir, cam.id)
+      .filter((f) => VIDEO_EXTS.has(path.extname(f.fullPath).toLowerCase()))
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    const overlapping: Array<{fullPath: string; startMs: number; endMs: number}> = [];
+    for (const file of candidates) {
+      // Quick pre-filter: skip files modified far before range start or long after range end
+      if (file.mtimeMs < rangeStartMs - 1000) continue;
+      if (file.mtimeMs > rangeEndMs + fallbackDurMs * 2) continue;
+
+      const probe = await probeMediaFile(file.fullPath);
+      const durMs = probe.durationSeconds ? probe.durationSeconds * 1000 : fallbackDurMs;
+      const segEndMs = file.mtimeMs;
+      const segStartMs = segEndMs - durMs;
+
+      if (segEndMs >= rangeStartMs && segStartMs <= rangeEndMs) {
+        overlapping.push({fullPath: file.fullPath, startMs: segStartMs, endMs: segEndMs});
+      }
+    }
+
+    if (overlapping.length === 0) {
+      res.status(404).json({
+        error: `Nenhum segmento de vídeo encontrado para ${cam.name} em ${date} entre ${startTime} e ${endTime}.`,
+      });
+      return;
+    }
+
+    const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const tempOut = path.join(os.tmpdir(), `domushub-range-${stamp}.mp4`);
+    const listFile = path.join(os.tmpdir(), `domushub-concat-${stamp}.txt`);
+
+    try {
+      const firstSegStart = overlapping[0].startMs;
+      const trimStartSec = Math.max(0, (rangeStartMs - firstSegStart) / 1000);
+      const totalSpanSec = Math.max(1, (rangeEndMs - Math.max(rangeStartMs, firstSegStart)) / 1000);
+
+      if (overlapping.length === 1) {
+        await createTrimmedClip(overlapping[0].fullPath, tempOut, trimStartSec, totalSpanSec);
+      } else {
+        await createConcatenatedClip(
+          overlapping.map((s) => s.fullPath),
+          listFile,
+          tempOut,
+          trimStartSec,
+          totalSpanSec,
+        );
+      }
+
+      const downloadName = sanitizeDownloadFilename(
+        `${safeCameraFolderName(cam.id)}_${date}_${startTime.replace(':', 'h')}-${endTime.replace(':', 'h')}.mp4`,
+      );
+      const log = appendLog(
+        'Armazenamento',
+        'Exportação Intervalo',
+        `Intervalo exportado de ${cam.name}: ${date} ${startTime}–${endTime} (${overlapping.length} seg.)`,
+        downloadName,
+      );
+      broadcastStateUpdate(log);
+
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      const stream = fs.createReadStream(tempOut);
+      const cleanup = () => {
+        safeUnlink(tempOut);
+        safeUnlink(listFile);
+      };
+      res.on('finish', cleanup);
+      res.on('close', cleanup);
+      stream.on('error', () => {
+        cleanup();
+        if (!res.headersSent) res.status(500).json({error: 'Erro ao enviar exportação'});
+      });
+      stream.pipe(res);
+    } catch (err) {
+      safeUnlink(tempOut);
+      safeUnlink(listFile);
+      res.status(500).json({
+        error: err instanceof Error ? `Falha ao exportar intervalo: ${err.message}` : 'Falha ao exportar intervalo',
+      });
+    }
+  });
+
+  app.delete('/api/recordings/file', (req, res) => {
+    const cameraId = String(req.query.cameraId || req.body?.cameraId || '');
+    const relPath = String(req.query.path || req.body?.path || '');
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).json({error: 'Arquivo de gravação não encontrado'});
+      return;
+    }
+
+    let freedBytes = 0;
+    try {
+      freedBytes = fs.statSync(resolved.fullPath).size;
+      fs.unlinkSync(resolved.fullPath);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? `Falha ao excluir arquivo: ${err.message}` : 'Falha ao excluir arquivo',
+      });
+      return;
+    }
+
+    const cam = hubState.cameras.find((c) => c.id === cameraId);
+    const log = appendLog(
+      'Armazenamento',
+      'Exclusão Manual',
+      `Arquivo removido de ${cam?.name ?? cameraId}: ${resolved.fileName} (${formatBytes(freedBytes)})`,
+      relPath,
+    );
+    broadcastStateUpdate(log);
+    res.json({deleted: relPath, freedBytes, disk: getStorageDiskStatus()});
   });
 
   app.delete('/api/cameras/:id', (req, res) => {
@@ -1106,6 +2145,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const [removed] = hubState.cameras.splice(idx, 1);
+    stopCameraRecorder(removed.id);
     const log = appendLog('Câmeras', removed.streamMode.toUpperCase(), `Câmera "${removed.name}" removida`, removed.id);
     broadcastStateUpdate(log);
     res.json({deleted: removed.id});
@@ -1236,6 +2276,24 @@ async function startServer(): Promise<void> {
   });
 
   setInterval(runSchedulerTick, 15000);
+  setInterval(() => {
+    if (hubState.storageConfig.autoCleanup) {
+      enforceStorageQuotas('auto');
+    }
+  }, 5 * 60 * 1000);
+
+  process.on('SIGINT', () => {
+    stopAllRecorders();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    stopAllRecorders();
+    process.exit(0);
+  });
+
+  for (const cam of hubState.cameras) {
+    syncCameraRecorder(cam);
+  }
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`DomusHub Local Server listening on http://0.0.0.0:${PORT}`);

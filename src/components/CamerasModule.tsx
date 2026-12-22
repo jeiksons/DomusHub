@@ -2,6 +2,7 @@ import {
   Camera,
   Download,
   Eye,
+  Film,
   Loader2,
   Maximize2,
   Plus,
@@ -31,10 +32,14 @@ interface CamerasModuleProps {
     resolution: string;
     motionDetection: boolean;
     recording: boolean;
+    quotaGb?: number;
+    retentionDays?: number;
+    loopRecording?: boolean;
   }) => Promise<void>;
   onDeleteCamera: (id: string) => void;
   onGetSuggestedSubnet: () => Promise<string>;
   onScanNetwork: (subnet?: string) => Promise<CameraScanResult>;
+  onViewRecordings?: (cameraId: string) => void;
 }
 
 const RTSP_PRESETS: Array<{label: string; user: string; path: string}> = [
@@ -62,6 +67,7 @@ export function CamerasModule({
   onDeleteCamera,
   onGetSuggestedSubnet,
   onScanNetwork,
+  onViewRecordings,
 }: CamerasModuleProps) {
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR'),
@@ -84,6 +90,9 @@ export function CamerasModule({
   const [newResolution, setNewResolution] = useState('1920×1080');
   const [newMotion, setNewMotion] = useState(true);
   const [newRecording, setNewRecording] = useState(false);
+  const [newQuotaGb, setNewQuotaGb] = useState('20');
+  const [newRetentionDays, setNewRetentionDays] = useState('7');
+  const [newLoopRecording, setNewLoopRecording] = useState(true);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -113,8 +122,14 @@ export function CamerasModule({
       resolution: newResolution,
       motionDetection: newMotion,
       recording: newRecording,
+      quotaGb: Math.max(1, Number(newQuotaGb) || 20),
+      retentionDays: Math.max(1, Number(newRetentionDays) || 7),
+      loopRecording: newLoopRecording,
     });
     setNewName('');
+    setNewQuotaGb('20');
+    setNewRetentionDays('7');
+    setNewLoopRecording(true);
     onCloseAddModal();
   };
 
@@ -258,6 +273,10 @@ export function CamerasModule({
                       </h2>
                       <span className="text-xs text-slate-500 dark:text-slate-400">{cam.room}</span>
                     </div>
+                    <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                      Cota {cam.quotaGb ?? 20} GB · {cam.retentionDays ?? 7}d · Loop{' '}
+                      {cam.loopRecording !== false ? 'ativo' : 'pausado'}
+                    </p>
 
                     <div className="mt-3 grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
                       {(['snapshot', 'hls', 'webrtc'] as const).map((mode) => (
@@ -350,6 +369,16 @@ export function CamerasModule({
                     </div>
 
                     <div className="flex items-center gap-1">
+                      {onViewRecordings && (
+                        <button
+                          type="button"
+                          onClick={() => onViewRecordings(cam.id)}
+                          aria-label={`Ver gravações de ${cam.name}`}
+                          className="rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <Film className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={isBusy}
@@ -504,6 +533,45 @@ export function CamerasModule({
                       onChange={(e) => setNewRecording(e.target.checked)}
                     />
                     Gravar continuamente
+                  </label>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-3 border-t border-slate-100 pt-3 dark:border-slate-800">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Cota (GB)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={newQuotaGb}
+                    onChange={(e) => setNewQuotaGb(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Retenção (dias)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={newRetentionDays}
+                    onChange={(e) => setNewRetentionDays(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <div className="flex items-end pb-2">
+                  <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={newLoopRecording}
+                      onChange={(e) => setNewLoopRecording(e.target.checked)}
+                    />
+                    Loop ativo
                   </label>
                 </div>
               </div>

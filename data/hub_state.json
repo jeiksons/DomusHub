@@ -1,0 +1,516 @@
+{
+  "climate": [
+    {
+      "id": "ac-sala",
+      "name": "Split Sala Inverter",
+      "room": "Sala de Estar",
+      "protocol": "SmartThings API",
+      "endpoint": "st://device/88a1-windfree-sala",
+      "online": true,
+      "power": true,
+      "targetTemp": 23,
+      "ambientTemp": 24.4,
+      "humidity": 54,
+      "mode": "cool",
+      "fanSpeed": "medium",
+      "swing": true,
+      "lastCommand": "setCoolingSetpoint(23°C)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "ac-quarto",
+      "name": "Ar-Condicionado Suíte",
+      "room": "Quarto Principal",
+      "protocol": "Tuya LAN",
+      "endpoint": "192.168.1.54 · id=bf92c1e0",
+      "online": true,
+      "power": false,
+      "targetTemp": 21,
+      "ambientTemp": 25.1,
+      "humidity": 58,
+      "mode": "cool",
+      "fanSpeed": "low",
+      "swing": false,
+      "lastCommand": "dp_1: false (Standby)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "ac-escritorio",
+      "name": "Climatizador Escritório",
+      "room": "Escritório",
+      "protocol": "Broadlink IR",
+      "endpoint": "192.168.1.60 · RM4 Mini",
+      "online": true,
+      "power": true,
+      "targetTemp": 22,
+      "ambientTemp": 23.8,
+      "humidity": 50,
+      "mode": "auto",
+      "fanSpeed": "medium",
+      "swing": false,
+      "lastCommand": "IR_SEND(code_22c_cool)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    }
+  ],
+  "lighting": [
+    {
+      "id": "light-sala-teto",
+      "name": "Painel LED Principal",
+      "room": "Sala de Estar",
+      "kind": "light",
+      "protocol": "MQTT",
+      "endpoint": "esp32/sala/luz-teto",
+      "online": true,
+      "power": true,
+      "dimmable": true,
+      "brightness": 78,
+      "colorTemp": 4000,
+      "lastCommand": "MQTT PUB {\"state\":\"ON\",\"brightness\":78}",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "light-sala-sanca",
+      "name": "Fita LED Sanca",
+      "room": "Sala de Estar",
+      "kind": "light",
+      "protocol": "Tuya LAN",
+      "endpoint": "192.168.1.41 · dp_20",
+      "online": true,
+      "power": true,
+      "dimmable": true,
+      "brightness": 45,
+      "colorTemp": 3000,
+      "lastCommand": "tuya.set_brightness(45%)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "light-cozinha",
+      "name": "Spots Bancada",
+      "room": "Cozinha",
+      "kind": "light",
+      "protocol": "Tasmota",
+      "endpoint": "http://192.168.1.47/cm?cmnd=Power",
+      "online": true,
+      "power": false,
+      "dimmable": false,
+      "brightness": 100,
+      "colorTemp": 5000,
+      "lastCommand": "Tasmota Power1 OFF",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "light-varanda",
+      "name": "Arandela Varanda",
+      "room": "Varanda Gourmet",
+      "kind": "light",
+      "protocol": "ESP32",
+      "endpoint": "esp32/varanda/rele-01",
+      "online": true,
+      "power": true,
+      "dimmable": false,
+      "lastCommand": "GPIO_14 = HIGH",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "plug-rack-sala",
+      "name": "Tomada Rack & Som",
+      "room": "Sala de Estar",
+      "kind": "outlet",
+      "protocol": "Tasmota",
+      "endpoint": "http://192.168.1.48 · Sonoff POW",
+      "online": true,
+      "power": true,
+      "powerWatts": 142.6,
+      "voltage": 127.4,
+      "currentAmps": 1.12,
+      "energyKwh": 1.84,
+      "lastCommand": "SENSOR TELE: 142.6W",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "plug-cafe",
+      "name": "Tomada Cafeteira",
+      "room": "Cozinha",
+      "kind": "outlet",
+      "protocol": "Tuya LAN",
+      "endpoint": "192.168.1.51 · Plug 16A",
+      "online": true,
+      "power": false,
+      "powerWatts": 0,
+      "voltage": 127.2,
+      "currentAmps": 0,
+      "energyKwh": 0.42,
+      "lastCommand": "dp_1: false",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    }
+  ],
+  "media": [
+    {
+      "id": "tv-sala",
+      "name": "LG OLED 55\" Sala",
+      "room": "Sala de Estar",
+      "protocol": "LG WebOS",
+      "endpoint": "ws://192.168.1.72:3000 (SSAP)",
+      "online": true,
+      "power": true,
+      "volume": 24,
+      "muted": false,
+      "activeApp": "YouTube",
+      "source": "HDMI 1",
+      "playing": true,
+      "lastCommand": "ssap://system.launcher/launch(youtube.leanback.v4)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "tv-quarto",
+      "name": "Mi Box S Quarto",
+      "room": "Quarto Principal",
+      "protocol": "ADB Android TV",
+      "endpoint": "192.168.1.75:5555 (ADB TCP)",
+      "online": true,
+      "power": false,
+      "volume": 16,
+      "muted": false,
+      "activeApp": "Netflix",
+      "source": "Android TV",
+      "playing": false,
+      "lastCommand": "adb shell input keyevent KEYCODE_SLEEP",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    },
+    {
+      "id": "soundbar-sala",
+      "name": "Soundbar Sala 3.1",
+      "room": "Sala de Estar",
+      "protocol": "Broadlink IR",
+      "endpoint": "192.168.1.60 · RM4 Mini IR",
+      "online": true,
+      "power": true,
+      "volume": 30,
+      "muted": false,
+      "activeApp": "ARC Óptico",
+      "source": "HDMI ARC",
+      "playing": true,
+      "lastCommand": "IR_SEND(VOL_UP)",
+      "updatedAt": "2026-12-21T23:28:31.829Z"
+    }
+  ],
+  "cameras": [],
+  "routines": [
+    {
+      "id": "rotina-bom-dia",
+      "name": "Bom Dia & Café",
+      "description": "Liga tomada da cafeteira, acende cozinha e desliga ar da suíte às 07:00.",
+      "enabled": true,
+      "triggerType": "cron",
+      "cronTime": "07:00",
+      "days": [
+        "seg",
+        "ter",
+        "qua",
+        "qui",
+        "sex"
+      ],
+      "actions": [
+        {
+          "id": "act-1",
+          "module": "lighting",
+          "deviceId": "plug-cafe",
+          "deviceName": "Tomada Cafeteira",
+          "commandLabel": "Ligar tomada",
+          "payload": {
+            "power": true
+          }
+        },
+        {
+          "id": "act-2",
+          "module": "lighting",
+          "deviceId": "light-cozinha",
+          "deviceName": "Spots Bancada",
+          "commandLabel": "Acender iluminação",
+          "payload": {
+            "power": true
+          }
+        },
+        {
+          "id": "act-3",
+          "module": "climate",
+          "deviceId": "ac-quarto",
+          "deviceName": "Ar-Condicionado Suíte",
+          "commandLabel": "Desligar ar-condicionado",
+          "payload": {
+            "power": false
+          }
+        }
+      ],
+      "lastRunAt": null,
+      "runCount": 14
+    },
+    {
+      "id": "rotina-cinema",
+      "name": "Modo Cinema na Sala",
+      "description": "Reduz sanca para 20%, desliga painel principal, ajusta split para 22°C e liga TV.",
+      "enabled": true,
+      "triggerType": "manual",
+      "cronTime": "20:30",
+      "days": [
+        "sex",
+        "sab",
+        "dom"
+      ],
+      "actions": [
+        {
+          "id": "act-4",
+          "module": "lighting",
+          "deviceId": "light-sala-teto",
+          "deviceName": "Painel LED Principal",
+          "commandLabel": "Desligar teto",
+          "payload": {
+            "power": false
+          }
+        },
+        {
+          "id": "act-5",
+          "module": "lighting",
+          "deviceId": "light-sala-sanca",
+          "deviceName": "Fita LED Sanca",
+          "commandLabel": "Dimerizar 20%",
+          "payload": {
+            "power": true,
+            "brightness": 20,
+            "colorTemp": 2700
+          }
+        },
+        {
+          "id": "act-6",
+          "module": "climate",
+          "deviceId": "ac-sala",
+          "deviceName": "Split Sala Inverter",
+          "commandLabel": "Ajustar 22°C",
+          "payload": {
+            "power": true,
+            "targetTemp": 22,
+            "mode": "cool"
+          }
+        },
+        {
+          "id": "act-7",
+          "module": "media",
+          "deviceId": "tv-sala",
+          "deviceName": "LG OLED 55\" Sala",
+          "commandLabel": "Ligar TV em Netflix",
+          "payload": {
+            "power": true,
+            "activeApp": "Netflix"
+          }
+        }
+      ],
+      "lastRunAt": null,
+      "runCount": 6
+    },
+    {
+      "id": "rotina-boa-noite",
+      "name": "Boa Noite Automático",
+      "description": "Apaga luzes da sala e varanda, desliga TV e liga ar-condicionado da suíte em 21°C.",
+      "enabled": true,
+      "triggerType": "cron",
+      "cronTime": "23:15",
+      "days": [
+        "dom",
+        "seg",
+        "ter",
+        "qua",
+        "qui",
+        "sex",
+        "sab"
+      ],
+      "actions": [
+        {
+          "id": "act-8",
+          "module": "lighting",
+          "deviceId": "light-sala-teto",
+          "deviceName": "Painel LED Principal",
+          "commandLabel": "Desligar teto",
+          "payload": {
+            "power": false
+          }
+        },
+        {
+          "id": "act-9",
+          "module": "lighting",
+          "deviceId": "light-varanda",
+          "deviceName": "Arandela Varanda",
+          "commandLabel": "Desligar varanda",
+          "payload": {
+            "power": false
+          }
+        },
+        {
+          "id": "act-10",
+          "module": "media",
+          "deviceId": "tv-sala",
+          "deviceName": "LG OLED 55\" Sala",
+          "commandLabel": "Desligar TV",
+          "payload": {
+            "power": false,
+            "playing": false
+          }
+        },
+        {
+          "id": "act-11",
+          "module": "climate",
+          "deviceId": "ac-quarto",
+          "deviceName": "Ar-Condicionado Suíte",
+          "commandLabel": "Ligar em 21°C",
+          "payload": {
+            "power": true,
+            "targetTemp": 21,
+            "mode": "cool",
+            "fanSpeed": "low"
+          }
+        }
+      ],
+      "lastRunAt": null,
+      "runCount": 28
+    }
+  ],
+  "logs": [
+    {
+      "id": "log-mxy0bo2z-8mq9",
+      "timestamp": "2026-12-22T01:10:21.611Z",
+      "module": "Câmeras",
+      "protocol": "HLS",
+      "message": "Câmera \"Cam Teste Gravacao\" removida",
+      "payload": "cam-mxy0bnam-v974"
+    },
+    {
+      "id": "log-mxy0bo2v-p23v",
+      "timestamp": "2026-12-22T01:10:21.607Z",
+      "module": "Armazenamento",
+      "protocol": "Exclusão Manual",
+      "message": "Arquivo removido de Cam Teste Gravacao: seg2.mp4 (4.4 KB)",
+      "payload": "seg2.mp4"
+    },
+    {
+      "id": "log-mxy0bo2r-fki3",
+      "timestamp": "2026-12-22T01:10:21.603Z",
+      "module": "Armazenamento",
+      "protocol": "Exclusão Manual",
+      "message": "Arquivo removido de Cam Teste Gravacao: seg1.mp4 (4.4 KB)",
+      "payload": "seg1.mp4"
+    },
+    {
+      "id": "log-mxy0bo2l-9fhl",
+      "timestamp": "2026-12-22T01:10:21.597Z",
+      "module": "Armazenamento",
+      "protocol": "Exportação Intervalo",
+      "message": "Intervalo exportado de Cam Teste Gravacao: 2026-12-22 01:10–01:11 (2 seg.)",
+      "payload": "cam-mxy0bnam-v974_2026-12-22_01h10-01h11.mp4"
+    },
+    {
+      "id": "log-mxy0bnrz-1f45",
+      "timestamp": "2026-12-22T01:10:21.215Z",
+      "module": "Armazenamento",
+      "protocol": "Exportação Clipe",
+      "message": "Trecho recortado de Cam Teste Gravacao: 1s–3s",
+      "payload": "seg1.mp4"
+    },
+    {
+      "id": "log-mxy0bnan-c22v",
+      "timestamp": "2026-12-22T01:10:20.591Z",
+      "module": "Câmeras",
+      "protocol": "HLS",
+      "message": "Nova câmera \"Cam Teste Gravacao\" cadastrada",
+      "payload": "rtsp://admin:****@192.168.0.251:554/stream1"
+    },
+    {
+      "id": "log-mxy04ldu-paso",
+      "timestamp": "2026-12-22T01:04:51.522Z",
+      "module": "Câmeras",
+      "protocol": "HLS",
+      "message": "Câmera \"Teste Cota\" removida",
+      "payload": "cam-mxy04dlz-4kt9"
+    },
+    {
+      "id": "log-mxy04ldn-z47i",
+      "timestamp": "2026-12-22T01:04:51.515Z",
+      "module": "Armazenamento",
+      "protocol": "Cota Câmera",
+      "message": "Teste Cota: 50 GB · 14 dia(s) · loop pausado",
+      "payload": "cam-mxy04dlz-4kt9"
+    },
+    {
+      "id": "log-mxy04ld3-4csl",
+      "timestamp": "2026-12-22T01:04:51.495Z",
+      "module": "Câmeras",
+      "protocol": "HLS",
+      "message": "Nova câmera \"Teste Cota\" cadastrada",
+      "payload": "rtsp://admin:1234@192.168.0.250:554/stream1"
+    },
+    {
+      "id": "log-mxy04ld2-hcxj",
+      "timestamp": "2026-12-22T01:04:51.494Z",
+      "module": "Câmeras",
+      "protocol": "FFmpeg",
+      "message": "Snapshot inicial falhou para Teste Cota",
+      "payload": "Command failed: ffmpeg -y -rtsp_transport tcp -i rtsp://admin:1234@192.168.0.250:554/stream1 -frames:v 1 -q:v 4 /app/applet/streams/cam-mxy04dlz-4kt9_snapshot.jpg\nffmpeg version 4.4.2-0ubuntu0.22.04.1+esm17 Copyright (c) 2000-2021 the FFmpeg developers\n  built with gcc 11 (Ubuntu 11.4.0-1ubuntu1~22.04.3)\n  configuration: --prefix=/usr --extra-version=0ubuntu0.22.04.1+esm17 --toolchain=hardened --libdir=/usr/lib/x86_64-linux-gnu --incdir=/usr/include/x86_64-linux-gnu --arch=amd64 --enable-gpl --disable-stripping --enable-gnutls --enable-ladspa --enable-libaom --enable-libass --enable-libbluray --enable-libbs2b --enable-libcaca --enable-libcdio --enable-libcodec2 --enable-libdav1d --enable-libflite --enable-libfontconfig --enable-libfreetype --enable-libfribidi --enable-libgme --enable-libgsm --enable-libjack --enable-libmp3lame --enable-libmysofa --enable-libopenjpeg --enable-libopenmpt --enable-libopus --enable-libpulse --enable-librabbitmq --enable-librubberband --enable-libshine --enable-libsnappy --enable-libsoxr --enable-libspeex --enable-libsrt --enable-libssh --enable-libtheora --enable-libtwolame --enable-libvidstab --enable-libvorbis --enable-libvpx --enable-libwebp --enable-libx265 --enable-libxml2 --enable-libxvid --enable-libzimg --enable-libzmq --enable-libzvbi --enable-lv2 --enable-omx --enable-openal --enable-opencl --enable-opengl --enable-sdl2 --enable-pocketsphinx --enable-librsvg --enable-libmfx --enable-libdc1394 --enable-libdrm --enable-libiec61883 --enable-chromaprint --enable-frei0r --enable-libx264 --enable-shared\n  libavutil      56. 70.100 / 56. 70.100\n  libavcodec     58.134.100 / 58.134.100\n  libavformat    58. 76.100 / 58. 76.100\n  libavdevice    58. 13.100 / 58. 13.100\n  libavfilter     7.110.100 /  7.110.100\n  libswscale      5.  9.100 /  5.  9.100\n  libswresample   3.  9.100 /  3.  9.100\n  libpostproc    55.  9.100 / 55.  9.100\n"
+    },
+    {
+      "id": "log-mxy0466w-pi8p",
+      "timestamp": "2026-12-22T01:04:31.832Z",
+      "module": "Armazenamento",
+      "protocol": "Loop Manual",
+      "message": "Limpeza FIFO concluída: 0 arquivo(s) removido(s) (0 B)",
+      "payload": "/app/applet/recordings · cota global 120 GB"
+    },
+    {
+      "id": "log-mxxxmp2l-h4m3",
+      "timestamp": "2026-12-21T23:54:57.261Z",
+      "module": "Câmeras",
+      "protocol": "WEBRTC",
+      "message": "Câmera \"Varanda Gourmet\" removida",
+      "payload": "cam-varanda"
+    },
+    {
+      "id": "log-mxxxmoep-9ua3",
+      "timestamp": "2026-12-21T23:54:56.401Z",
+      "module": "Câmeras",
+      "protocol": "SNAPSHOT",
+      "message": "Câmera \"Sala de Estar\" removida",
+      "payload": "cam-sala"
+    },
+    {
+      "id": "log-mxxxmnp3-56dy",
+      "timestamp": "2026-12-21T23:54:55.479Z",
+      "module": "Câmeras",
+      "protocol": "HLS",
+      "message": "Câmera \"Entrada & Garagem\" removida",
+      "payload": "cam-entrada"
+    },
+    {
+      "id": "log-mxxwopqt-zmmx",
+      "timestamp": "2026-12-21T23:28:31.829Z",
+      "module": "Servidor",
+      "protocol": "HTTP REST + WebSocket",
+      "message": "Servidor Central inicializado com regras locais em rules.json",
+      "payload": "port=3000 · ws=/ws · scheduler=15s"
+    },
+    {
+      "id": "log-mxxwopqt-69q1",
+      "timestamp": "2026-12-21T23:28:31.829Z",
+      "module": "Iluminação",
+      "protocol": "Tasmota",
+      "message": "Telemetria recebida de Tomada Rack & Som",
+      "payload": "POWER=ON · 142.6W · 127.4V · 1.12A"
+    }
+  ],
+  "serverStartedAt": "2026-12-21T23:28:31.829Z",
+  "storageConfig": {
+    "recordingsDir": "/app/applet/recordings",
+    "totalQuotaGb": 120,
+    "autoCleanup": true,
+    "segmentMinutes": 15,
+    "cleanupIntervalMinutes": 5,
+    "lastCleanupAt": "2026-12-22T01:09:57.557Z",
+    "lastFreedBytes": 0
+  }
+}

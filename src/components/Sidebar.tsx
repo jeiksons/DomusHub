@@ -1,6 +1,8 @@
 import {
   Camera,
   Code2,
+  Film,
+  HardDrive,
   Home,
   Lightbulb,
   Moon,
@@ -29,6 +31,8 @@ const NAV_ITEMS: Array<{id: NavSection; label: string; icon: typeof Home}> = [
   {id: 'lighting', label: 'Iluminação e Tomadas', icon: Lightbulb},
   {id: 'media', label: 'Mídia & TV', icon: Tv},
   {id: 'cameras', label: 'Câmeras RTSP', icon: Camera},
+  {id: 'recordings', label: 'Gravações', icon: Film},
+  {id: 'storage', label: 'Armazenamento', icon: HardDrive},
   {id: 'routines', label: 'Motor de Rotinas', icon: Workflow},
   {id: 'fastapi', label: 'Servidor FastAPI', icon: Code2},
 ];
