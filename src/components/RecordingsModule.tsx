@@ -1,4 +1,5 @@
 import {
+  AlertCircle,
   CalendarClock,
   Check,
   Download,
@@ -9,12 +10,14 @@ import {
   RefreshCw,
   Scissors,
   Search,
+  ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {
   CameraDevice,
+  MotionEvent,
   RecordingItem,
   RecordingProbeResponse,
   RecordingsListResponse,
@@ -22,8 +25,12 @@ import type {
 
 interface RecordingsModuleProps {
   cameras: CameraDevice[];
+  motionEvents?: MotionEvent[];
   busyIds: Record<string, boolean>;
   initialCameraId?: string;
+  initialMotionEvent?: MotionEvent | null;
+  onConsumeInitialMotionEvent?: () => void;
+  onGetMotionSnapshotUrl?: (path: string) => string;
   showExportModal: boolean;
   onOpenExportModal: () => void;
   onCloseExportModal: () => void;
@@ -75,10 +82,78 @@ function formatDateLabel(dateKey: string): string {
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
 }
 
+const DEFAULT_SEGMENT_MIN = 15;
+const FILENAME_STAMP_RE = /(\d{4})-(\d{2})-(\d{2})[_T ](\d{2})[-:](\d{2})[-:](\d{2})/;
+
+function getLocalDateKey(value: Date | string | number): string {
+  const d = value instanceof Date ? value : new Date(value);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function getLocalMinutesOfDay(ms: number): number {
+  const d = new Date(ms);
+  return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60;
+}
+
+function getRecordingRangeMs(item: RecordingItem, fallbackMin = DEFAULT_SEGMENT_MIN): {startMs: number; endMs: number} {
+  const modifiedMs = new Date(item.modifiedAt).getTime();
+  const match = FILENAME_STAMP_RE.exec(item.fileName);
+  if (match) {
+    const startMs = new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4]),
+      Number(match[5]),
+      Number(match[6]),
+      0,
+    ).getTime();
+    if (Number.isFinite(startMs)) {
+      const hasValidEnd =
+        Number.isFinite(modifiedMs) &&
+        modifiedMs > startMs &&
+        modifiedMs - startMs <= 4 * 3600 * 1000;
+      const endMs = hasValidEnd ? modifiedMs : startMs + fallbackMin * 60 * 1000;
+      return {startMs, endMs};
+    }
+  }
+  const safeEnd = Number.isFinite(modifiedMs) ? modifiedMs : Date.now();
+  const spanMs = item.isVideo ? fallbackMin * 60 * 1000 : 60 * 1000;
+  return {startMs: safeEnd - spanMs, endMs: safeEnd};
+}
+
+function findMatchingVideoForMotion(
+  ev: MotionEvent,
+  items: RecordingItem[],
+): {item: RecordingItem; seekSeconds: number; range: {startMs: number; endMs: number}} | null {
+  const eventMs = new Date(ev.timestamp).getTime();
+  if (!Number.isFinite(eventMs)) return null;
+
+  let best: {item: RecordingItem; seekSeconds: number; range: {startMs: number; endMs: number}; diff: number} | null = null;
+  for (const item of items) {
+    if (!item.isVideo || item.cameraId !== ev.cameraId) continue;
+    const range = getRecordingRangeMs(item);
+    if (eventMs >= range.startMs - 5000 && eventMs <= range.endMs + 5000) {
+      const rawOffsetSec = Math.floor((eventMs - range.startMs) / 1000);
+      const seekSeconds = Math.max(0, rawOffsetSec - 2);
+      const diff = eventMs >= range.startMs && eventMs <= range.endMs ? 0 : Math.min(Math.abs(eventMs - range.startMs), Math.abs(eventMs - range.endMs));
+      if (!best || diff < best.diff) {
+        best = {item, seekSeconds, range, diff};
+      }
+    }
+  }
+
+  return best ? {item: best.item, seekSeconds: best.seekSeconds, range: best.range} : null;
+}
+
 export function RecordingsModule({
   cameras,
+  motionEvents = [],
   busyIds,
   initialCameraId,
+  initialMotionEvent = null,
+  onConsumeInitialMotionEvent,
+  onGetMotionSnapshotUrl,
   showExportModal,
   onOpenExportModal,
   onCloseExportModal,
@@ -108,8 +183,18 @@ export function RecordingsModule({
   const [clipError, setClipError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
+  const [activeMotionEvent, setActiveMotionEvent] = useState<MotionEvent | null>(null);
+  const [motionNotice, setMotionNotice] = useState<{
+    event: MotionEvent;
+    matched: boolean;
+    seekSeconds?: number;
+    fileName?: string;
+  } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const playerSectionRef = useRef<HTMLElement | null>(null);
+  const pendingSeekRef = useRef<{itemId: string; seconds: number; autoPlay: boolean} | null>(null);
+  const pendingJumpEventRef = useRef<MotionEvent | null>(null);
 
   // Range export modal state
   const [rangeCameraId, setRangeCameraId] = useState<string>(
@@ -202,29 +287,206 @@ export function RecordingsModule({
     };
   }, [onProbeRecording, selectedItem]);
 
+  const timelineDates = useMemo(() => {
+    const set = new Set<string>(data?.dates ?? []);
+    for (const ev of motionEvents) {
+      if (cameraFilter !== 'all' && ev.cameraId !== cameraFilter) continue;
+      set.add(getLocalDateKey(ev.timestamp));
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [data, motionEvents, cameraFilter]);
+
   const timelineDateKey = useMemo(() => {
     if (dateFilter !== 'all') return dateFilter;
-    return selectedItem?.dateKey ?? data?.dates[0] ?? '';
-  }, [dateFilter, selectedItem, data]);
+    if (activeMotionEvent) return getLocalDateKey(activeMotionEvent.timestamp);
+    return selectedItem?.dateKey ?? timelineDates[0] ?? '';
+  }, [dateFilter, activeMotionEvent, selectedItem, timelineDates]);
 
-  const timelineBlocks = useMemo(() => {
-    if (!data || !timelineDateKey) return [];
-    return data.items
-      .filter((item) => item.dateKey === timelineDateKey)
-      .map((item) => {
-        const dt = new Date(item.modifiedAt);
-        const startMinutes = dt.getHours() * 60 + dt.getMinutes();
-        const durationMin = item.isVideo ? 10 : 3;
-        const leftPct = Math.max(0, Math.min(99, (startMinutes / 1440) * 100));
-        const widthPct = Math.max(0.8, Math.min(100 - leftPct, (durationMin / 1440) * 100));
-        const kind: 'video' | 'motion' | 'snapshot' = !item.isVideo
-          ? 'snapshot'
-          : /mov|motion|alarm/i.test(item.fileName)
-            ? 'motion'
-            : 'video';
-        return {item, leftPct, widthPct, kind, timeLabel: dt.toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})};
+  const applySeekNow = useCallback((targetSeconds: number, autoPlay: boolean) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : null;
+    const clamped = dur !== null ? Math.max(0, Math.min(Math.max(0, dur - 0.5), targetSeconds)) : Math.max(0, targetSeconds);
+    try {
+      video.currentTime = clamped;
+    } catch {
+      // ignore if browser not ready yet
+    }
+    if (autoPlay) {
+      void video.play().catch(() => {
+        // autoplay may be blocked until user interaction
       });
-  }, [data, timelineDateKey]);
+    }
+  }, []);
+
+  const handleJumpToMotionEvent = useCallback(
+    (ev: MotionEvent, itemsOverride?: RecordingItem[]) => {
+      const pool = itemsOverride ?? data?.items ?? [];
+      setActiveMotionEvent(ev);
+      const match = findMatchingVideoForMotion(ev, pool);
+
+      if (!match) {
+        setMotionNotice({event: ev, matched: false});
+        playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+        return;
+      }
+
+      setMotionNotice({
+        event: ev,
+        matched: true,
+        seekSeconds: match.seekSeconds,
+        fileName: match.item.fileName,
+      });
+
+      if (selectedId === match.item.id && videoRef.current && videoRef.current.readyState >= 1) {
+        pendingSeekRef.current = null;
+        applySeekNow(match.seekSeconds, true);
+      } else {
+        pendingSeekRef.current = {
+          itemId: match.item.id,
+          seconds: match.seekSeconds,
+          autoPlay: true,
+        };
+        setSelectedId(match.item.id);
+      }
+      playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    },
+    [applySeekNow, data, selectedId],
+  );
+
+  // Trigger jump requested from Overview or Movimento & Eventos (even if filters already match)
+  useEffect(() => {
+    if (!initialMotionEvent) return;
+    const evDate = getLocalDateKey(initialMotionEvent.timestamp);
+    setActiveMotionEvent(initialMotionEvent);
+    const alreadyMatches =
+      cameraFilter === initialMotionEvent.cameraId &&
+      dateFilter === evDate &&
+      typeFilter === 'all' &&
+      searchInput === '' &&
+      !loading &&
+      data !== null;
+
+    if (alreadyMatches && data) {
+      pendingJumpEventRef.current = null;
+      handleJumpToMotionEvent(initialMotionEvent, data.items);
+    } else {
+      pendingJumpEventRef.current = initialMotionEvent;
+      setCameraFilter(initialMotionEvent.cameraId);
+      setDateFilter(evDate);
+      setTypeFilter('all');
+      setSearchInput('');
+    }
+    onConsumeInitialMotionEvent?.();
+  }, [
+    cameraFilter,
+    data,
+    dateFilter,
+    handleJumpToMotionEvent,
+    initialMotionEvent,
+    loading,
+    onConsumeInitialMotionEvent,
+    searchInput,
+    typeFilter,
+  ]);
+
+  // Consume pending jump once matching recordings arrive
+  useEffect(() => {
+    const ev = pendingJumpEventRef.current;
+    if (!ev || loading || !data) return;
+    const evDate = getLocalDateKey(ev.timestamp);
+    if (cameraFilter !== ev.cameraId || dateFilter !== evDate) return;
+    pendingJumpEventRef.current = null;
+    handleJumpToMotionEvent(ev, data.items);
+  }, [cameraFilter, data, dateFilter, handleJumpToMotionEvent, loading]);
+
+  const timelineLanes = useMemo(() => {
+    if (!timelineDateKey) return [];
+    const itemsOnDay = (data?.items ?? []).filter((item) => item.dateKey === timelineDateKey);
+    const eventsOnDay = motionEvents.filter((ev) => getLocalDateKey(ev.timestamp) === timelineDateKey);
+
+    const visibleCameras =
+      cameraFilter !== 'all'
+        ? cameras.filter((c) => c.id === cameraFilter)
+        : cameras;
+
+    const lanes = visibleCameras.map((cam) => {
+      const blocks = itemsOnDay
+        .filter((item) => item.cameraId === cam.id)
+        .map((item) => {
+          const range = getRecordingRangeMs(item);
+          const startMin = getLocalMinutesOfDay(range.startMs);
+          const endMin = Math.max(startMin + 1, getLocalMinutesOfDay(range.endMs));
+          const wrapsMidnight = range.endMs > range.startMs && endMin < startMin;
+          const durationMin = wrapsMidnight ? 1440 - startMin : Math.max(item.isVideo ? 6 : 2, endMin - startMin);
+          const leftPct = Math.max(0, Math.min(99.2, (startMin / 1440) * 100));
+          const widthPct = Math.max(0.7, Math.min(100 - leftPct, (durationMin / 1440) * 100));
+          const kind: 'video' | 'snapshot' = item.isVideo ? 'video' : 'snapshot';
+          const startLabel = new Date(range.startMs).toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+          const endLabel = new Date(range.endMs).toLocaleTimeString('pt-BR', {
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+          return {item, leftPct, widthPct, kind, timeLabel: `${startLabel}–${endLabel}`};
+        });
+
+      const markers = eventsOnDay
+        .filter((ev) => ev.cameraId === cam.id)
+        .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+        .map((ev) => {
+          const evMs = new Date(ev.timestamp).getTime();
+          const minOfDay = getLocalMinutesOfDay(evMs);
+          const leftPct = Math.max(0.6, Math.min(99.4, (minOfDay / 1440) * 100));
+          const match = findMatchingVideoForMotion(ev, itemsOnDay);
+          const timeLabel = new Date(evMs).toLocaleTimeString('pt-BR');
+          return {ev, leftPct, timeLabel, hasVideo: Boolean(match), seekSeconds: match?.seekSeconds ?? null};
+        });
+
+      return {cam, blocks, markers};
+    });
+
+    // Prioritize cameras with recordings or motion detections on the selected date
+    return lanes.sort((a, b) => {
+      const scoreA = a.markers.length * 10 + a.blocks.length;
+      const scoreB = b.markers.length * 10 + b.blocks.length;
+      if (scoreA !== scoreB) return scoreB - scoreA;
+      return a.cam.name.localeCompare(b.cam.name);
+    });
+  }, [cameraFilter, cameras, data, motionEvents, timelineDateKey]);
+
+  const timelineTotals = useMemo(() => {
+    let recordings = 0;
+    let detections = 0;
+    for (const lane of timelineLanes) {
+      recordings += lane.blocks.length;
+      detections += lane.markers.length;
+    }
+    return {recordings, detections};
+  }, [timelineLanes]);
+
+  const selectedVideoMotions = useMemo(() => {
+    if (!selectedItem || !selectedItem.isVideo) return [];
+    const range = getRecordingRangeMs(selectedItem);
+    return motionEvents
+      .filter((ev) => {
+        if (ev.cameraId !== selectedItem.cameraId) return false;
+        const evMs = new Date(ev.timestamp).getTime();
+        return evMs >= range.startMs - 5000 && evMs <= range.endMs + 5000;
+      })
+      .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
+      .map((ev) => {
+        const evMs = new Date(ev.timestamp).getTime();
+        const seekSeconds = Math.max(0, Math.floor((evMs - range.startMs) / 1000) - 2);
+        return {
+          ev,
+          seekSeconds,
+          timeLabel: new Date(evMs).toLocaleTimeString('pt-BR'),
+        };
+      });
+  }, [motionEvents, selectedItem]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -240,6 +502,11 @@ export function RecordingsModule({
     if (dur && Number.isFinite(dur) && dur > 0) {
       setVideoDuration(dur);
       setClipEnd((prev) => (prev > 0 && prev <= dur ? prev : Math.min(dur, 60)));
+    }
+    const pending = pendingSeekRef.current;
+    if (pending && selectedItem && pending.itemId === selectedItem.id) {
+      pendingSeekRef.current = null;
+      applySeekNow(pending.seconds, pending.autoPlay);
     }
   };
 
@@ -437,11 +704,14 @@ export function RecordingsModule({
             </label>
             <select
               value={dateFilter}
-              onChange={(e) => setDateFilter(e.target.value)}
+              onChange={(e) => {
+                setDateFilter(e.target.value);
+                setActiveMotionEvent(null);
+              }}
               className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               <option value="all">Todas as datas</option>
-              {(data?.dates ?? []).map((d) => (
+              {timelineDates.map((d) => (
                 <option key={d} value={d}>
                   {formatDateLabel(d)}
                 </option>
@@ -482,24 +752,36 @@ export function RecordingsModule({
         </div>
       </section>
 
-      {/* Linha do Tempo 24h (estilo SIM Next Playback) */}
-      {data && timelineDateKey && (
-        <section className="rounded-xl border border-slate-200 bg-white px-5 py-4 space-y-2.5 dark:border-slate-800 dark:bg-slate-900">
+      {/* Linha do Tempo 24h dividida por câmera com marcações de movimento */}
+      {timelineDateKey && timelineLanes.length > 0 && (
+        <section
+          aria-label="Linha do Tempo por Câmera"
+          className="rounded-xl border border-slate-200 bg-white px-5 py-4 space-y-3 dark:border-slate-800 dark:bg-slate-900"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-display font-semibold text-slate-900 dark:text-slate-100">
-              Linha do Tempo 24h ·{' '}
-              <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
-                {formatDateLabel(timelineDateKey)} ({timelineBlocks.length} registros)
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-display font-semibold text-slate-900 dark:text-slate-100">
+                Linha do Tempo 24h ·{' '}
+                <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                  {formatDateLabel(timelineDateKey)}
+                </span>
               </span>
-            </span>
+              <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                ({timelineTotals.recordings} gravação(ões) ·{' '}
+                <span className="text-amber-600 dark:text-amber-400 font-medium">
+                  {timelineTotals.detections} detecção(ões)
+                </span>
+                )
+              </span>
+            </div>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400">
               <span className="inline-flex items-center gap-1">
                 <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
-                Contínua
+                Gravação
               </span>
               <span className="inline-flex items-center gap-1">
-                <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" />
-                Movimento / Evento
+                <span className="h-2.5 w-2.5 rounded-full bg-amber-500 ring-1 ring-amber-300" />
+                Movimento (clique p/ ver vídeo)
               </span>
               <span className="inline-flex items-center gap-1">
                 <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
@@ -512,37 +794,131 @@ export function RecordingsModule({
             </div>
           </div>
 
-          <div className="relative h-9 w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
-            {[0, 3, 6, 9, 12, 15, 18, 21].map((h) => (
-              <div
-                key={h}
-                style={{left: `${(h / 24) * 100}%`}}
-                className="pointer-events-none absolute top-0 bottom-0 border-l border-slate-200/80 dark:border-slate-800"
-              />
-            ))}
-            {timelineBlocks.map(({item, leftPct, widthPct, kind, timeLabel}) => {
-              const isSelected = selectedItem?.id === item.id;
-              const colorCls = isSelected
-                ? 'bg-red-600 z-10'
-                : kind === 'motion'
-                  ? 'bg-amber-500 hover:bg-amber-400'
-                  : kind === 'snapshot'
-                    ? 'bg-emerald-500 hover:bg-emerald-400'
-                    : 'bg-sky-500 hover:bg-sky-400';
+          <div className="space-y-2">
+            {timelineLanes.map(({cam, blocks, markers}) => {
+              const isCamFiltered = cameraFilter === cam.id;
               return (
-                <button
-                  key={`tl-${item.id}`}
-                  type="button"
-                  onClick={() => setSelectedId(item.id)}
-                  title={`${item.cameraName} · ${timeLabel} · ${item.fileName}`}
-                  style={{left: `${leftPct}%`, width: `${widthPct}%`}}
-                  className={`absolute top-1.5 bottom-1.5 rounded-[2px] transition-colors ${colorCls}`}
-                />
+                <div
+                  key={`lane-${cam.id}`}
+                  className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-3"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setCameraFilter(isCamFiltered ? 'all' : cam.id)}
+                    title={isCamFiltered ? 'Mostrar todas as câmeras' : `Filtrar por ${cam.name}`}
+                    className={`flex w-full shrink-0 items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left transition-colors sm:w-44 ${
+                      isCamFiltered
+                        ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                        : 'border-slate-200 bg-slate-50 text-slate-800 hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800/70'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <p className="truncate text-[11px] font-semibold leading-tight">{cam.name}</p>
+                      <p
+                        className={`truncate font-mono text-[10px] leading-tight tabular-nums ${
+                          isCamFiltered
+                            ? 'text-slate-300 dark:text-slate-600'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }`}
+                      >
+                        {blocks.length} arq ·{' '}
+                        <span
+                          className={
+                            markers.length > 0 && !isCamFiltered
+                              ? 'font-semibold text-amber-600 dark:text-amber-400'
+                              : ''
+                          }
+                        >
+                          {markers.length} mov
+                        </span>
+                      </p>
+                    </div>
+                  </button>
+
+                  <div className="relative h-10 w-full flex-1 rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
+                    {[0, 3, 6, 9, 12, 15, 18, 21].map((h) => (
+                      <div
+                        key={h}
+                        style={{left: `${(h / 24) * 100}%`}}
+                        className="pointer-events-none absolute top-0 bottom-0 border-l border-slate-200/80 dark:border-slate-800"
+                      />
+                    ))}
+
+                    {blocks.length === 0 && markers.length === 0 && (
+                      <span className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[10px] text-slate-400">
+                        Sem gravações ou detecções neste dia
+                      </span>
+                    )}
+
+                    {/* Segmentos gravados */}
+                    {blocks.map(({item, leftPct, widthPct, kind, timeLabel}) => {
+                      const isSelected = selectedItem?.id === item.id;
+                      const colorCls = isSelected
+                        ? 'bg-red-600 z-10'
+                        : kind === 'snapshot'
+                          ? 'bg-emerald-500 hover:bg-emerald-400'
+                          : 'bg-sky-500 hover:bg-sky-400';
+                      return (
+                        <button
+                          key={`tl-${item.id}`}
+                          type="button"
+                          onClick={() => {
+                            setActiveMotionEvent(null);
+                            setMotionNotice(null);
+                            setSelectedId(item.id);
+                          }}
+                          title={`${cam.name} · ${timeLabel} · ${item.fileName}`}
+                          style={{left: `${leftPct}%`, width: `${widthPct}%`}}
+                          className={`absolute top-2.5 bottom-2 rounded-[2px] transition-colors ${colorCls}`}
+                        />
+                      );
+                    })}
+
+                    {/* Marcações de detecção de movimento */}
+                    {markers.map(({ev, leftPct, timeLabel, hasVideo}) => {
+                      const isSelected = activeMotionEvent?.id === ev.id;
+                      return (
+                        <button
+                          key={`mv-${ev.id}`}
+                          type="button"
+                          onClick={() => handleJumpToMotionEvent(ev)}
+                          aria-label={`Movimento em ${cam.name} às ${timeLabel}`}
+                          title={`${cam.name} · Movimento às ${timeLabel} (${ev.intensity.toFixed(1)}%)${
+                            hasVideo ? ' · Clique para abrir o vídeo' : ' · Sem vídeo gravado neste horário'
+                          }`}
+                          style={{left: `${leftPct}%`}}
+                          className={`group absolute top-0 bottom-0 z-20 -translate-x-1/2 flex flex-col items-center justify-start focus:outline-none ${
+                            isSelected ? 'z-30' : ''
+                          }`}
+                        >
+                          <span
+                            className={`mt-0.5 h-2.5 w-2.5 rounded-full border transition-transform group-hover:scale-125 ${
+                              isSelected
+                                ? 'scale-125 border-white bg-red-600 ring-2 ring-red-400'
+                                : hasVideo
+                                  ? 'border-white bg-amber-500 dark:border-slate-950'
+                                  : 'border-white bg-amber-300/90 dark:border-slate-950'
+                            }`}
+                          />
+                          <span
+                            className={`w-[2px] flex-1 ${
+                              isSelected
+                                ? 'bg-red-600'
+                                : hasVideo
+                                  ? 'bg-amber-500 group-hover:bg-amber-400'
+                                  : 'bg-amber-400/70'
+                            }`}
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
               );
             })}
           </div>
 
-          <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+          <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums sm:pl-[188px]">
             <span>00h</span>
             <span>03h</span>
             <span>06h</span>
@@ -553,6 +929,50 @@ export function RecordingsModule({
             <span>21h</span>
             <span>24h</span>
           </div>
+
+          {motionNotice && (
+            <div
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+                motionNotice.matched
+                  ? 'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-200'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-200'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                {motionNotice.event.snapshotUrl && onGetMotionSnapshotUrl ? (
+                  <img
+                    src={onGetMotionSnapshotUrl(motionNotice.event.snapshotUrl)}
+                    alt={`Detecção em ${motionNotice.event.cameraName}`}
+                    className="h-10 w-16 shrink-0 rounded object-cover border border-black/10"
+                  />
+                ) : (
+                  <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                )}
+                <div className="min-w-0">
+                  <p className="font-medium">
+                    {motionNotice.event.cameraName} ·{' '}
+                    <span className="font-mono tabular-nums">
+                      {new Date(motionNotice.event.timestamp).toLocaleString('pt-BR')}
+                    </span>{' '}
+                    ({motionNotice.event.intensity.toFixed(1)}%)
+                  </p>
+                  <p className="text-[11px] opacity-85 truncate">
+                    {motionNotice.matched
+                      ? `Abrindo vídeo ${motionNotice.fileName} em ${formatSeconds(motionNotice.seekSeconds ?? 0)}.`
+                      : 'Nenhum vídeo gravado neste horário para esta câmera (confira se a gravação estava ativa).'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMotionNotice(null)}
+                aria-label="Fechar aviso"
+                className="rounded p-1 hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -682,7 +1102,7 @@ export function RecordingsModule({
         </section>
 
         {/* Player & Recortador */}
-        <section className="xl:col-span-5">
+        <section ref={playerSectionRef} className="xl:col-span-5">
           <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4 xl:sticky xl:top-6 dark:border-slate-800 dark:bg-slate-900">
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
               Pré-visualização &amp; Recorte de Trecho
@@ -726,6 +1146,44 @@ export function RecordingsModule({
                   </p>
                 </div>
 
+                {selectedItem.isVideo && selectedVideoMotions.length > 0 && (
+                  <div className="space-y-2 rounded-lg border border-amber-200/80 bg-amber-50/60 p-3 dark:border-amber-900/50 dark:bg-amber-950/25">
+                    <p className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      {selectedVideoMotions.length} detecção(ões) neste vídeo (clique para pular)
+                    </p>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selectedVideoMotions.map(({ev, seekSeconds, timeLabel}) => {
+                        const isActive = activeMotionEvent?.id === ev.id;
+                        return (
+                          <button
+                            key={`chip-${ev.id}`}
+                            type="button"
+                            onClick={() => {
+                              setActiveMotionEvent(ev);
+                              setMotionNotice({
+                                event: ev,
+                                matched: true,
+                                seekSeconds,
+                                fileName: selectedItem.fileName,
+                              });
+                              applySeekNow(seekSeconds, true);
+                            }}
+                            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 font-mono text-[10px] tabular-nums transition-colors ${
+                              isActive
+                                ? 'border-red-500 bg-red-600 text-white'
+                                : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100 dark:border-amber-800 dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-amber-950/60'
+                            }`}
+                          >
+                            <span className="h-1.5 w-1.5 rounded-full bg-current" />
+                            {timeLabel} ({ev.intensity.toFixed(0)}%)
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {selectedItem.isVideo && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-950">
                     <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
@@ -762,12 +1220,26 @@ export function RecordingsModule({
                       </span>
                     </div>
 
-                    {/* Barra visual do intervalo */}
+                    {/* Barra visual do intervalo com marcadores de movimento */}
                     <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
                       <div
                         className="absolute top-0 bottom-0 rounded-full bg-slate-900 dark:bg-slate-100"
                         style={{left: `${trimLeftPct}%`, width: `${trimWidthPct}%`}}
                       />
+                      {videoDuration > 0 &&
+                        selectedVideoMotions.map(({ev, seekSeconds}) => (
+                          <button
+                            key={`bar-mv-${ev.id}`}
+                            type="button"
+                            onClick={() => {
+                              setActiveMotionEvent(ev);
+                              applySeekNow(seekSeconds, true);
+                            }}
+                            title={`Pular para movimento (${ev.intensity.toFixed(1)}%)`}
+                            style={{left: `${Math.max(1, Math.min(99, (seekSeconds / videoDuration) * 100))}%`}}
+                            className="absolute top-0 bottom-0 w-1 -translate-x-1/2 bg-amber-500 hover:bg-amber-400"
+                          />
+                        ))}
                     </div>
 
                     <div className="grid grid-cols-2 gap-3">

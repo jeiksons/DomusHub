@@ -102,6 +102,7 @@ interface CamerasModuleProps {
   onGetSuggestedSubnet: () => Promise<string>;
   onScanNetwork: (subnet?: string) => Promise<CameraScanResult>;
   onViewRecordings?: (cameraId: string) => void;
+  onOpenMotionInTimeline?: (event: MotionEvent) => void;
   activeTab?: MonitorTab;
   onChangeTab?: (tab: MonitorTab) => void;
   recordingsContent?: ReactNode;
@@ -196,6 +197,7 @@ export function CamerasModule({
   onGetSuggestedSubnet,
   onScanNetwork,
   onViewRecordings,
+  onOpenMotionInTimeline,
   activeTab: controlledTab,
   onChangeTab,
   recordingsContent,
@@ -1801,14 +1803,19 @@ export function CamerasModule({
                             </p>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
-                            {onViewRecordings && (
+                            {(onOpenMotionInTimeline || onViewRecordings) && (
                               <button
                                 type="button"
-                                onClick={() => onViewRecordings(ev.cameraId)}
-                                title="Ver gravações desta câmera"
-                                className="rounded-md border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                onClick={() =>
+                                  onOpenMotionInTimeline
+                                    ? onOpenMotionInTimeline(ev)
+                                    : onViewRecordings?.(ev.cameraId)
+                                }
+                                title="Ir para o vídeo desta detecção na linha do tempo"
+                                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-1 text-[10px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300 dark:hover:bg-amber-950/70"
                               >
-                                <Film className="h-3.5 w-3.5" />
+                                <Film className="h-3 w-3" />
+                                Vídeo
                               </button>
                             )}
                             {onDeleteMotionEvent && (

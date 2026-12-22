@@ -11,7 +11,7 @@ import {Sidebar} from './components/Sidebar';
 import {StorageModule} from './components/StorageModule';
 import {TopBar} from './components/TopBar';
 import {useHubConnection} from './hooks/useHubConnection';
-import type {NavSection} from './types/hub';
+import type {MotionEvent, NavSection} from './types/hub';
 
 export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
@@ -35,7 +35,15 @@ export default function App() {
   const [camerasTab, setCamerasTab] = useState<MonitorTab>('mosaic');
   const [showExportRangeModal, setShowExportRangeModal] = useState(false);
   const [recordingsCameraFilter, setRecordingsCameraFilter] = useState<string>('all');
+  const [pendingMotionJump, setPendingMotionJump] = useState<MotionEvent | null>(null);
   const [showCreateRoutineModal, setShowCreateRoutineModal] = useState(false);
+
+  const handleOpenMotionInTimeline = (ev: MotionEvent) => {
+    setRecordingsCameraFilter(ev.cameraId);
+    setPendingMotionJump(ev);
+    setCamerasTab('recordings');
+    setActiveSection('cameras');
+  };
 
   const {
     state,
@@ -239,6 +247,7 @@ export default function App() {
                     setCamerasTab('events');
                     setActiveSection('cameras');
                   }}
+                  onOpenMotionInTimeline={handleOpenMotionInTimeline}
                 />
               )}
 
@@ -315,11 +324,16 @@ export default function App() {
                     setRecordingsCameraFilter(camId);
                     setCamerasTab('recordings');
                   }}
+                  onOpenMotionInTimeline={handleOpenMotionInTimeline}
                   recordingsContent={
                     <RecordingsModule
                       cameras={state.cameras}
+                      motionEvents={state.motionEvents ?? []}
                       busyIds={busyIds}
                       initialCameraId={recordingsCameraFilter}
+                      initialMotionEvent={pendingMotionJump}
+                      onConsumeInitialMotionEvent={() => setPendingMotionJump(null)}
+                      onGetMotionSnapshotUrl={getMotionSnapshotUrl}
                       showExportModal={showExportRangeModal}
                       onOpenExportModal={() => setShowExportRangeModal(true)}
                       onCloseExportModal={() => setShowExportRangeModal(false)}

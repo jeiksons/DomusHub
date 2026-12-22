@@ -9,7 +9,7 @@ import {
   Tv,
   Workflow,
 } from 'lucide-react';
-import type {HubState, NavSection} from '../types/hub';
+import type {HubState, MotionEvent, NavSection} from '../types/hub';
 
 interface OverviewModuleProps {
   state: HubState;
@@ -19,6 +19,7 @@ interface OverviewModuleProps {
   onToggleClimate: (id: string, power: boolean) => void;
   onGetMotionSnapshotUrl?: (path: string) => string;
   onOpenMotionEvents?: () => void;
+  onOpenMotionInTimeline?: (event: MotionEvent) => void;
 }
 
 export function OverviewModule({
@@ -29,6 +30,7 @@ export function OverviewModule({
   onToggleClimate,
   onGetMotionSnapshotUrl,
   onOpenMotionEvents,
+  onOpenMotionInTimeline,
 }: OverviewModuleProps) {
   const motionEvents = state.motionEvents ?? [];
   const nowMs = Date.now();
@@ -360,8 +362,13 @@ export function OverviewModule({
                   key={ev.id}
                   type="button"
                   onClick={() =>
-                    onOpenMotionEvents ? onOpenMotionEvents() : onNavigate('cameras')
+                    onOpenMotionInTimeline
+                      ? onOpenMotionInTimeline(ev)
+                      : onOpenMotionEvents
+                        ? onOpenMotionEvents()
+                        : onNavigate('cameras')
                   }
+                  title="Abrir esta detecção na linha do tempo de gravações"
                   className="flex items-center gap-3 rounded-lg border border-slate-200 p-2.5 text-left transition-colors hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50"
                 >
                   <div className="h-14 w-20 shrink-0 overflow-hidden rounded-md bg-slate-100 dark:bg-slate-800">
