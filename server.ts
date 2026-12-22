@@ -574,8 +574,44 @@ function stopAllRecorders(): void {
   }
 }
 
+function decodeSafe(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+// Codifica caracteres especiais (ex.: @, #, :, espaço) apenas na credencial antes do ÚLTIMO '@'
+function normalizeRtspUrl(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^(rtsps?:\/\/)(.+)$/i.exec(trimmed);
+  if (!match) return trimmed;
+  const scheme = match[1];
+  const rest = match[2];
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
+  const lastAt = authority.lastIndexOf('@');
+  if (lastAt === -1) return trimmed;
+  const userInfo = authority.slice(0, lastAt);
+  const hostPort = authority.slice(lastAt + 1);
+  const colonIdx = userInfo.indexOf(':');
+  if (colonIdx === -1) {
+    return `${scheme}${encodeURIComponent(decodeSafe(userInfo))}@${hostPort}${pathPart}`;
+  }
+  const user = userInfo.slice(0, colonIdx);
+  const pass = userInfo.slice(colonIdx + 1);
+  return `${scheme}${encodeURIComponent(decodeSafe(user))}:${encodeURIComponent(decodeSafe(pass))}@${hostPort}${pathPart}`;
+}
+
+function maskRtspSecrets(text: string): string {
+  return text.replace(/(rtsps?:\/\/[^:/\s]+:)([^@\s]+)(@)/gi, '$1****$3');
+}
+
 function syncCameraRecorder(cam: CameraDevice): void {
-  const shouldRecord = cam.recording && isValidRtspUrl(cam.rtspUrl) && !cam.rtspUrl.includes('****');
+  const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
+  const shouldRecord = cam.recording && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
   if (!shouldRecord) {
     stopCameraRecorder(cam.id);
     return;
@@ -599,7 +635,7 @@ function syncCameraRecorder(cam: CameraDevice): void {
       '-rtsp_transport',
       'tcp',
       '-i',
-      cam.rtspUrl,
+      normalizedUrl,
       '-c',
       'copy',
       '-f',
@@ -709,6 +745,7 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
   // 8 fps em largura 960px + format=yuvj420p para compatibilidade total com FFmpeg 6/7/8
   const fps = 8;
   const transport = preferredTransport.get(cam.id) ?? 'tcp';
+  const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
   const proc = spawn(
     'ffmpeg',
     [
@@ -722,7 +759,7 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       '-probesize',
       '2000000',
       '-i',
-      cam.rtspUrl,
+      normalizedUrl,
       '-an',
       '-vf',
       `fps=${fps},scale=960:-2,format=yuvj420p`,
@@ -761,8 +798,9 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       .filter(Boolean)
       .pop();
     if (lastLine) {
-      session.lastError = lastLine;
-      lastStreamErrors.set(cam.id, lastLine);
+      const sanitized = maskRtspSecrets(lastLine);
+      session.lastError = sanitized;
+      lastStreamErrors.set(cam.id, sanitized);
     }
   });
 
@@ -856,7 +894,7 @@ function scheduleLiveStreamIdleStop(camId: string): void {
 
 function isValidRtspUrl(raw: string): boolean {
   try {
-    const parsed = new URL(raw);
+    const parsed = new URL(normalizeRtspUrl(raw));
     return parsed.protocol === 'rtsp:' || parsed.protocol === 'rtsps:';
   } catch {
     return false;
@@ -868,9 +906,10 @@ function captureRtspSnapshot(camId: string, rtspUrl: string): Promise<string> {
     const safeId = camId.replace(/[^a-zA-Z0-9_-]/g, '');
     const fileName = `${safeId}_snapshot.jpg`;
     const outputPath = path.join(STREAMS_DIR, fileName);
+    const normalizedUrl = normalizeRtspUrl(rtspUrl);
     execFile(
       'ffmpeg',
-      ['-y', '-rtsp_transport', 'tcp', '-i', rtspUrl, '-frames:v', '1', '-q:v', '4', outputPath],
+      ['-y', '-rtsp_transport', 'tcp', '-i', normalizedUrl, '-frames:v', '1', '-q:v', '4', outputPath],
       {timeout: 10000},
       (err) => {
         if (err) {
