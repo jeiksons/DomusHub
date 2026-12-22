@@ -209,8 +209,11 @@ export function useHubConnection(customBaseUrl: string) {
   );
 
   const getCameraLiveFrameUrl = useCallback(
-    (id: string, timestamp: number) =>
-      buildHttpUrl(`/api/cameras/${id}/live.jpg?t=${timestamp}`),
+    (id: string, timestamp: number, sinceFrame?: number) => {
+      const sinceParam =
+        typeof sinceFrame === 'number' && sinceFrame > 0 ? `&since=${sinceFrame}` : '';
+      return buildHttpUrl(`/api/cameras/${id}/live.jpg?t=${timestamp}${sinceParam}`);
+    },
     [buildHttpUrl],
   );
 

@@ -560,10 +560,31 @@ function listAllRecordings(filters?: {
   };
 }
 
-// Gerenciador leve de gravação contínua em segmentos via FFmpeg (somente para URLs RTSP reais)
+// Gerenciador 24/7 de gravação contínua em segmentos via FFmpeg (auto-reconexão + watchdog)
+interface RecorderMeta {
+  startedAt: number;
+  lastSize: number;
+  lastMtimeMs: number;
+  lastGrowthAt: number;
+  retries: number;
+  transport: 'tcp' | 'udp';
+  stderrTail: string;
+  restartTimer: NodeJS.Timeout | null;
+}
+
 const activeRecorders = new Map<string, ChildProcess>();
+const recorderMetas = new Map<string, RecorderMeta>();
+
+function clearRecorderTimer(camId: string): void {
+  const meta = recorderMetas.get(camId);
+  if (meta?.restartTimer) {
+    clearTimeout(meta.restartTimer);
+    meta.restartTimer = null;
+  }
+}
 
 function stopCameraRecorder(camId: string): void {
+  clearRecorderTimer(camId);
   const proc = activeRecorders.get(camId);
   if (proc) {
     activeRecorders.delete(camId);
@@ -573,10 +594,11 @@ function stopCameraRecorder(camId: string): void {
       // ignore
     }
   }
+  recorderMetas.delete(camId);
 }
 
 function stopAllRecorders(): void {
-  for (const camId of Array.from(activeRecorders.keys())) {
+  for (const camId of new Set([...activeRecorders.keys(), ...recorderMetas.keys()])) {
     stopCameraRecorder(camId);
   }
 }
@@ -872,6 +894,67 @@ function deleteEmapImageFile(imageUrl: string | null | undefined): void {
   }
 }
 
+function getLatestCameraRecordingStat(camId: string): {size: number; mtimeMs: number} {
+  const baseDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+  const camDir = path.join(baseDir, safeCameraFolderName(camId));
+  if (!fs.existsSync(camDir)) return {size: 0, mtimeMs: 0};
+  let latestMtime = 0;
+  let latestSize = 0;
+  try {
+    for (const entry of fs.readdirSync(camDir)) {
+      if (!entry.toLowerCase().endsWith('.mp4')) continue;
+      const full = path.join(camDir, entry);
+      const st = fs.statSync(full);
+      if (st.mtimeMs >= latestMtime) {
+        latestMtime = st.mtimeMs;
+        latestSize = st.size;
+      }
+    }
+  } catch {
+    return {size: 0, mtimeMs: 0};
+  }
+  return {size: latestSize, mtimeMs: latestMtime};
+}
+
+function scheduleRecorderRestart(camId: string, reason?: string): void {
+  const currentCam = hubState.cameras.find((c) => c.id === camId);
+  const normalizedUrl = currentCam ? normalizeRtspUrl(currentCam.rtspUrl) : '';
+  const shouldKeepRecording =
+    Boolean(currentCam) &&
+    Boolean(currentCam?.recording) &&
+    isValidRtspUrl(normalizedUrl) &&
+    !currentCam!.rtspUrl.includes('****');
+  if (!shouldKeepRecording) {
+    stopCameraRecorder(camId);
+    return;
+  }
+
+  clearRecorderTimer(camId);
+  const meta = recorderMetas.get(camId) ?? {
+    startedAt: Date.now(),
+    lastSize: 0,
+    lastMtimeMs: 0,
+    lastGrowthAt: Date.now(),
+    retries: 0,
+    transport: preferredTransport.get(camId) ?? 'tcp',
+    stderrTail: '',
+    restartTimer: null,
+  };
+  meta.retries += 1;
+  const delayMs = Math.min(15000, 3000 + Math.min(4, meta.retries - 1) * 3000);
+  if (reason && meta.retries <= 3) {
+    console.warn(`[recorder:${camId}] reiniciando em ${Math.round(delayMs / 1000)}s: ${maskRtspSecrets(reason)}`);
+  }
+  meta.restartTimer = setTimeout(() => {
+    meta.restartTimer = null;
+    const latestCam = hubState.cameras.find((c) => c.id === camId);
+    if (latestCam && latestCam.recording) {
+      syncCameraRecorder(latestCam);
+    }
+  }, delayMs);
+  recorderMetas.set(camId, meta);
+}
+
 function syncCameraRecorder(cam: CameraDevice): void {
   const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
   const shouldRecord = cam.recording && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
@@ -880,6 +963,7 @@ function syncCameraRecorder(cam: CameraDevice): void {
     return;
   }
   if (activeRecorders.has(cam.id)) return;
+  clearRecorderTimer(cam.id);
 
   const baseDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
   const camDir = path.join(baseDir, safeCameraFolderName(cam.id));
@@ -889,14 +973,36 @@ function syncCameraRecorder(cam: CameraDevice): void {
   const segSeconds = Math.max(60, Math.min(7200, (hubState.storageConfig.segmentMinutes || 15) * 60));
   const outputPattern = path.join(camDir, '%Y-%m-%d_%H-%M-%S.mp4');
 
+  const prevMeta = recorderMetas.get(cam.id);
+  const transport: 'tcp' | 'udp' = prevMeta?.transport ?? preferredTransport.get(cam.id) ?? 'tcp';
+  const latestStat = getLatestCameraRecordingStat(cam.id);
+  const now = Date.now();
+  const meta: RecorderMeta = {
+    startedAt: now,
+    lastSize: latestStat.size,
+    lastMtimeMs: latestStat.mtimeMs,
+    lastGrowthAt: now,
+    retries: prevMeta?.retries ?? 0,
+    transport,
+    stderrTail: '',
+    restartTimer: null,
+  };
+  recorderMetas.set(cam.id, meta);
+
   const proc = spawn(
     'ffmpeg',
     [
       '-hide_banner',
       '-loglevel',
       'error',
+      '-fflags',
+      '+genpts+discardcorrupt',
+      '-err_detect',
+      'ignore_err',
       '-rtsp_transport',
-      'tcp',
+      transport,
+      '-timeout',
+      '10000000',
       '-i',
       normalizedUrl,
       '-c',
@@ -905,26 +1011,88 @@ function syncCameraRecorder(cam: CameraDevice): void {
       'segment',
       '-segment_time',
       String(segSeconds),
+      '-segment_atclocktime',
+      '1',
       '-reset_timestamps',
       '1',
       '-strftime',
       '1',
       outputPattern,
     ],
-    {stdio: 'ignore'},
+    {stdio: ['ignore', 'ignore', 'pipe']},
   );
 
   activeRecorders.set(cam.id, proc);
-  proc.on('exit', () => {
-    if (activeRecorders.get(cam.id) === proc) {
-      activeRecorders.delete(cam.id);
-    }
+
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    meta.stderrTail = (meta.stderrTail + chunk.toString('utf-8')).slice(-800);
   });
-  proc.on('error', () => {
-    if (activeRecorders.get(cam.id) === proc) {
-      activeRecorders.delete(cam.id);
+
+  const handleExit = (reason: string) => {
+    if (activeRecorders.get(cam.id) !== proc) return;
+    activeRecorders.delete(cam.id);
+
+    const lastLine = meta.stderrTail
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop();
+
+    // Alterna automaticamente entre TCP e UDP se o transporte atual falhar
+    if (
+      Date.now() - meta.startedAt < 15000 &&
+      lastLine &&
+      /461|unsupported transport|timeout|connection refused/i.test(lastLine)
+    ) {
+      meta.transport = meta.transport === 'tcp' ? 'udp' : 'tcp';
+      preferredTransport.set(cam.id, meta.transport);
     }
+
+    scheduleRecorderRestart(cam.id, lastLine || reason);
+  };
+
+  proc.on('exit', (code, signal) => {
+    handleExit(`exit code=${code ?? 'null'} signal=${signal ?? 'null'}`);
   });
+  proc.on('error', (err) => {
+    handleExit(err.message);
+  });
+}
+
+function runRecorderWatchdog(): void {
+  const now = Date.now();
+  for (const cam of hubState.cameras) {
+    const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
+    const shouldRecord = cam.recording && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
+    if (!shouldRecord) continue;
+
+    const proc = activeRecorders.get(cam.id);
+    const meta = recorderMetas.get(cam.id);
+    if (!proc) {
+      if (!meta?.restartTimer) {
+        syncCameraRecorder(cam);
+      }
+      continue;
+    }
+
+    if (!meta) continue;
+    const st = getLatestCameraRecordingStat(cam.id);
+    if (st.mtimeMs > meta.lastMtimeMs || st.size !== meta.lastSize) {
+      meta.lastMtimeMs = st.mtimeMs;
+      meta.lastSize = st.size;
+      meta.lastGrowthAt = now;
+      meta.retries = 0;
+    } else if (now - meta.lastGrowthAt > 90000) {
+      // Socket RTSP travado silenciosamente há > 90s: força reconexão imediata
+      meta.transport = meta.transport === 'tcp' ? 'udp' : 'tcp';
+      console.warn(`[recorder:${cam.id}] sem gravar dados há >90s, reconectando (${meta.transport.toUpperCase()})`);
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 // Motor compartilhado de streaming ao vivo MJPEG via FFmpeg (baixa latência, sem dependências extras)
@@ -1021,8 +1189,8 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     stopLiveStream(cam.id);
   }
 
-  // 8 fps em largura 960px + format=yuvj420p para compatibilidade total com FFmpeg 6/7/8
-  const fps = 8;
+  // 15 fps em largura 960px + low_delay/nobuffer para reprodução fluida e baixo uso de CPU
+  const fps = 15;
   const transport = preferredTransport.get(cam.id) ?? 'tcp';
   const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
   const proc = spawn(
@@ -1031,19 +1199,27 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       '-hide_banner',
       '-loglevel',
       'error',
+      '-fflags',
+      'nobuffer',
+      '-flags',
+      'low_delay',
       '-rtsp_transport',
       transport,
       '-analyzeduration',
-      '2000000',
+      '1000000',
       '-probesize',
-      '2000000',
+      '1000000',
+      '-threads',
+      '2',
       '-i',
       normalizedUrl,
       '-an',
       '-vf',
-      `fps=${fps},scale=960:-2,format=yuvj420p`,
+      `fps=${fps},scale=960:-2:flags=fast_bilinear,format=yuvj420p`,
       '-q:v',
-      '6',
+      '7',
+      '-flush_packets',
+      '1',
       '-f',
       'image2pipe',
       '-vcodec',
@@ -1210,6 +1386,28 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
 
 function waitForFirstFrame(session: LiveStreamSession, timeoutMs = 6000): Promise<Buffer | null> {
   if (session.lastFrame) return Promise.resolve(session.lastFrame);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (frame: Buffer | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      session.frameWaiters.delete(finish);
+      resolve(frame);
+    };
+    const timer = setTimeout(() => finish(session.lastFrame), timeoutMs);
+    session.frameWaiters.add(finish);
+  });
+}
+
+function waitForNextFrame(
+  session: LiveStreamSession,
+  afterFrameCount: number,
+  timeoutMs = 1200,
+): Promise<Buffer | null> {
+  if (session.lastFrame && session.frameCount !== afterFrameCount) {
+    return Promise.resolve(session.lastFrame);
+  }
   return new Promise((resolve) => {
     let done = false;
     const finish = (frame: Buffer | null) => {
@@ -2627,7 +2825,7 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Frame JPEG ao vivo servido direto da RAM (compartilha o mesmo FFmpeg do stream, sem buffering)
+  // Frame JPEG ao vivo sincronizado por quadro (?since=N) direto da RAM (fluidez real, zero duplicatas)
   app.get('/api/cameras/:id/live.jpg', async (req, res) => {
     const cam = hubState.cameras.find((c) => c.id === req.params.id);
     if (!cam) {
@@ -2638,10 +2836,22 @@ async function startServer(): Promise<void> {
       res.status(422).json({error: 'URL RTSP não configurada'});
       return;
     }
+    res.socket?.setNoDelay(true);
     const session = getOrStartLiveStream(cam);
     session.lastPolledAt = Date.now();
 
-    const frame = session.lastFrame ?? (await waitForFirstFrame(session, 6000));
+    const sinceRaw = req.query.since;
+    const sinceCount = typeof sinceRaw === 'string' && /^\d+$/.test(sinceRaw) ? Number(sinceRaw) : null;
+
+    let frame: Buffer | null;
+    if (!session.lastFrame) {
+      frame = await waitForFirstFrame(session, 6000);
+    } else if (sinceCount !== null && sinceCount === session.frameCount) {
+      frame = await waitForNextFrame(session, sinceCount, 1200);
+    } else {
+      frame = session.lastFrame;
+    }
+
     if (frame) {
       res.setHeader('Content-Type', 'image/jpeg');
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
@@ -3338,6 +3548,7 @@ async function startServer(): Promise<void> {
   });
 
   setInterval(runSchedulerTick, 15000);
+  setInterval(runRecorderWatchdog, 20000);
   setInterval(() => {
     if (hubState.storageConfig.autoCleanup) {
       enforceStorageQuotas('auto');

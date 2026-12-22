@@ -51,7 +51,7 @@ interface CamerasModuleProps {
   onCloseAddModal: () => void;
   onUpdateConfig: (id: string, payload: Record<string, unknown>) => void;
   onCaptureSnapshot: (id: string) => void;
-  onGetLiveFrameUrl: (id: string, timestamp: number) => string;
+  onGetLiveFrameUrl: (id: string, timestamp: number, sinceFrame?: number) => string;
   onAddCamera: (payload: {
     name: string;
     room: string;
@@ -305,39 +305,49 @@ export function CamerasModule({
 
     const controllers: AbortController[] = [];
     const timers: number[] = [];
+    const lastCounts: Record<string, number> = {};
     let cancelled = false;
 
     for (const cam of activeCams) {
-      const intervalMs = cam.streamMode === 'snapshot' ? 2500 : 140;
+      const isSnapshot = cam.streamMode === 'snapshot';
       const controller = new AbortController();
       controllers.push(controller);
 
       const pump = async () => {
         if (cancelled) return;
-        let nextDelay = intervalMs;
+        let nextDelay = isSnapshot ? 2500 : 0;
         try {
-          const url = onGetLiveFrameUrl(cam.id, Date.now());
+          const prevCount = isSnapshot ? undefined : lastCounts[cam.id];
+          const url = onGetLiveFrameUrl(cam.id, Date.now(), prevCount);
           const res = await fetch(url, {cache: 'no-store', signal: controller.signal});
           if (cancelled) return;
 
           if (res.ok) {
             const frameCount = Number(res.headers.get('X-Frame-Count') || '0');
             const transport = (res.headers.get('X-Stream-Transport') || 'tcp').toUpperCase();
-            const blob = await res.blob();
-            if (cancelled) return;
 
-            const nextObjectUrl = URL.createObjectURL(blob);
-            const prevObjectUrl = blobUrlsRef.current[cam.id];
-            blobUrlsRef.current[cam.id] = nextObjectUrl;
-            setLiveBlobUrls((prev) => ({...prev, [cam.id]: nextObjectUrl}));
-            if (prevObjectUrl) {
-              URL.revokeObjectURL(prevObjectUrl);
+            // Evita re-decodificar o mesmo quadro caso o servidor atinja o timeout de espera
+            if (!isSnapshot && prevCount && frameCount === prevCount) {
+              nextDelay = 40;
+            } else {
+              const blob = await res.blob();
+              if (cancelled) return;
+
+              lastCounts[cam.id] = frameCount;
+              const nextObjectUrl = URL.createObjectURL(blob);
+              const prevObjectUrl = blobUrlsRef.current[cam.id];
+              blobUrlsRef.current[cam.id] = nextObjectUrl;
+              setLiveBlobUrls((prev) => ({...prev, [cam.id]: nextObjectUrl}));
+              if (prevObjectUrl) {
+                // Revoga apenas após o próximo quadro de pintura para troca sem piscadas ou engasgos
+                window.setTimeout(() => URL.revokeObjectURL(prevObjectUrl), 250);
+              }
+              setLiveMeta((prev) => ({
+                ...prev,
+                [cam.id]: {frameCount, transport, active: true},
+              }));
+              setStreamErrors((prev) => (prev[cam.id] ? {...prev, [cam.id]: null} : prev));
             }
-            setLiveMeta((prev) => ({
-              ...prev,
-              [cam.id]: {frameCount, transport, active: true},
-            }));
-            setStreamErrors((prev) => (prev[cam.id] ? {...prev, [cam.id]: null} : prev));
           } else {
             let errText = `HTTP ${res.status}`;
             try {
@@ -355,22 +365,26 @@ export function CamerasModule({
               },
             }));
             setStreamErrors((prev) => (prev[cam.id] === errText ? prev : {...prev, [cam.id]: errText}));
-            nextDelay = 2500;
+            nextDelay = 2000;
           }
         } catch (err) {
           if (cancelled || controller.signal.aborted) return;
           const msg = err instanceof Error ? err.message : 'Falha de conexão com a câmera';
           setStreamErrors((prev) => (prev[cam.id] === msg ? prev : {...prev, [cam.id]: msg}));
-          nextDelay = 2500;
+          nextDelay = 2000;
         }
 
         if (!cancelled) {
-          const t = window.setTimeout(pump, nextDelay);
-          timers.push(t);
+          if (nextDelay === 0) {
+            void pump();
+          } else {
+            const t = window.setTimeout(pump, nextDelay);
+            timers.push(t);
+          }
         }
       };
 
-      pump();
+      void pump();
     }
 
     return () => {
