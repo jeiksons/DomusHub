@@ -24,7 +24,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import {useEffect, useMemo, useRef, useState} from 'react';
+import {type ReactNode, useEffect, useMemo, useRef, useState} from 'react';
 import type {
   CameraDevice,
   CameraScanResult,
@@ -95,9 +95,12 @@ interface CamerasModuleProps {
   onGetSuggestedSubnet: () => Promise<string>;
   onScanNetwork: (subnet?: string) => Promise<CameraScanResult>;
   onViewRecordings?: (cameraId: string) => void;
+  activeTab?: MonitorTab;
+  onChangeTab?: (tab: MonitorTab) => void;
+  recordingsContent?: ReactNode;
 }
 
-type MonitorTab = 'mosaic' | 'cards' | 'emap' | 'events';
+export type MonitorTab = 'mosaic' | 'cards' | 'recordings' | 'emap' | 'events';
 
 const LAYOUT_OPTIONS: Array<{id: MosaicLayout; label: string; count: number}> = [
   {id: '1x1', label: '1×1', count: 1},
@@ -181,8 +184,19 @@ export function CamerasModule({
   onGetSuggestedSubnet,
   onScanNetwork,
   onViewRecordings,
+  activeTab: controlledTab,
+  onChangeTab,
+  recordingsContent,
 }: CamerasModuleProps) {
-  const [activeTab, setActiveTab] = useState<MonitorTab>('mosaic');
+  const [internalTab, setInternalTab] = useState<MonitorTab>('mosaic');
+  const activeTab = controlledTab ?? internalTab;
+  const setActiveTab = (tab: MonitorTab) => {
+    if (onChangeTab) {
+      onChangeTab(tab);
+    } else {
+      setInternalTab(tab);
+    }
+  };
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR'),
   );
@@ -805,6 +819,7 @@ export function CamerasModule({
           [
             {id: 'mosaic', label: 'Mosaico Ao Vivo', icon: LayoutGrid},
             {id: 'cards', label: 'Gerenciar Câmeras', icon: Grid2x2},
+            ...(recordingsContent ? ([{id: 'recordings', label: 'Gravações', icon: Film}] as const) : []),
             {id: 'emap', label: 'E-Map (Planta)', icon: MapIcon},
             {id: 'events', label: `Eventos (${cameraEvents.length})`, icon: Bell},
           ] as const
@@ -1350,7 +1365,10 @@ export function CamerasModule({
         </>
       )}
 
-      {/* ABA 3: E-MAP (Planta Baixa Interativa) */}
+      {/* ABA 3: GRAVAÇÕES & PLAYBACK */}
+      {activeTab === 'recordings' && recordingsContent}
+
+      {/* ABA 4: E-MAP (Planta Baixa Interativa) */}
       {activeTab === 'emap' && (
         <EmapPanel
           emaps={emaps}

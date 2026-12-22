@@ -1,5 +1,5 @@
 import {useEffect, useState} from 'react';
-import {CamerasModule} from './components/CamerasModule';
+import {CamerasModule, type MonitorTab} from './components/CamerasModule';
 import {ClimateModule} from './components/ClimateModule';
 import {FastApiServerModule} from './components/FastApiServerModule';
 import {LightingModule} from './components/LightingModule';
@@ -32,6 +32,7 @@ export default function App() {
   const [showAddClimateModal, setShowAddClimateModal] = useState(false);
   const [showAddLightingModal, setShowAddLightingModal] = useState(false);
   const [showAddCameraModal, setShowAddCameraModal] = useState(false);
+  const [camerasTab, setCamerasTab] = useState<MonitorTab>('mosaic');
   const [showExportRangeModal, setShowExportRangeModal] = useState(false);
   const [recordingsCameraFilter, setRecordingsCameraFilter] = useState<string>('all');
   const [showCreateRoutineModal, setShowCreateRoutineModal] = useState(false);
@@ -69,6 +70,8 @@ export default function App() {
     getSuggestedSubnet,
     scanCamerasOnLan,
     fetchStorageStatus,
+    fetchAvailableDisks,
+    activateStorageDisk,
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,
@@ -119,6 +122,12 @@ export default function App() {
           onClick: () => setShowCreateRoutineModal(true),
         };
       case 'cameras':
+        if (camerasTab === 'recordings') {
+          return {
+            label: 'Exportar Intervalo',
+            onClick: () => setShowExportRangeModal(true),
+          };
+        }
         return {
           label: 'Nova Câmera',
           onClick: () => setShowAddCameraModal(true),
@@ -133,7 +142,8 @@ export default function App() {
           label: 'Ver Gravações',
           onClick: () => {
             setRecordingsCameraFilter('all');
-            setActiveSection('recordings');
+            setCamerasTab('recordings');
+            setActiveSection('cameras');
           },
         };
       case 'fastapi':
@@ -261,6 +271,8 @@ export default function App() {
                   emaps={state.emaps ?? []}
                   eventLogs={state.logs}
                   busyIds={busyIds}
+                  activeTab={camerasTab}
+                  onChangeTab={setCamerasTab}
                   showAddModal={showAddCameraModal}
                   onOpenAddModal={() => setShowAddCameraModal(true)}
                   onCloseAddModal={() => setShowAddCameraModal(false)}
@@ -284,26 +296,25 @@ export default function App() {
                   onScanNetwork={scanCamerasOnLan}
                   onViewRecordings={(camId) => {
                     setRecordingsCameraFilter(camId);
-                    setActiveSection('recordings');
+                    setCamerasTab('recordings');
                   }}
-                />
-              )}
-
-              {activeSection === 'recordings' && (
-                <RecordingsModule
-                  cameras={state.cameras}
-                  busyIds={busyIds}
-                  initialCameraId={recordingsCameraFilter}
-                  showExportModal={showExportRangeModal}
-                  onOpenExportModal={() => setShowExportRangeModal(true)}
-                  onCloseExportModal={() => setShowExportRangeModal(false)}
-                  onFetchRecordings={fetchRecordings}
-                  onProbeRecording={probeRecording}
-                  onGetStreamUrl={getRecordingStreamUrl}
-                  onGetDownloadUrl={getRecordingDownloadUrl}
-                  onDeleteRecording={deleteRecordingFile}
-                  onDownloadClip={downloadRecordingClip}
-                  onExportRange={exportRecordingRange}
+                  recordingsContent={
+                    <RecordingsModule
+                      cameras={state.cameras}
+                      busyIds={busyIds}
+                      initialCameraId={recordingsCameraFilter}
+                      showExportModal={showExportRangeModal}
+                      onOpenExportModal={() => setShowExportRangeModal(true)}
+                      onCloseExportModal={() => setShowExportRangeModal(false)}
+                      onFetchRecordings={fetchRecordings}
+                      onProbeRecording={probeRecording}
+                      onGetStreamUrl={getRecordingStreamUrl}
+                      onGetDownloadUrl={getRecordingDownloadUrl}
+                      onDeleteRecording={deleteRecordingFile}
+                      onDownloadClip={downloadRecordingClip}
+                      onExportRange={exportRecordingRange}
+                    />
+                  }
                 />
               )}
 
@@ -311,13 +322,16 @@ export default function App() {
                 <StorageModule
                   busyIds={busyIds}
                   onFetchStatus={fetchStorageStatus}
+                  onFetchDisks={fetchAvailableDisks}
+                  onUseDisk={activateStorageDisk}
                   onUpdateConfig={updateStorageConfig}
                   onUpdateCameraStorage={updateCameraStorage}
                   onRunCleanup={runStorageCleanup}
                   onPurgeCameraRecordings={purgeCameraRecordings}
                   onViewCameraRecordings={(camId) => {
                     setRecordingsCameraFilter(camId);
-                    setActiveSection('recordings');
+                    setCamerasTab('recordings');
+                    setActiveSection('cameras');
                   }}
                 />
               )}

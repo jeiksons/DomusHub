@@ -173,6 +173,35 @@ export interface StorageStatusResponse {
   disk: StorageDiskStatus;
 }
 
+export interface DetectedStorageDisk {
+  id: string;
+  name: string;
+  devicePath: string;
+  model: string;
+  label: string;
+  fstype: string;
+  transport: string;
+  removable: boolean;
+  readonly: boolean;
+  type: string;
+  mounted: boolean;
+  mountpoint: string | null;
+  suggestedDir: string | null;
+  totalBytes: number;
+  freeBytes: number;
+  usedBytes: number;
+  writable: boolean;
+  isSystemRoot: boolean;
+  isCurrent: boolean;
+  mountHint: string | null;
+}
+
+export interface StorageDisksResponse {
+  scannedAt: string;
+  currentDir: string;
+  disks: DetectedStorageDisk[];
+}
+
 export interface RecordingItem {
   id: string;
   cameraId: string;

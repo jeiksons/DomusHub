@@ -12,6 +12,7 @@ import type {
   CameraDevice,
   CameraStorageUsage,
   ClimateDevice,
+  DetectedStorageDisk,
   EmapCameraPin,
   EmapFloor,
   HubLogEntry,
@@ -168,6 +169,223 @@ function getStorageDiskStatus(): StorageDiskStatus {
     totalAllocatedGb: Number(totalAllocatedGb.toFixed(1)),
     perCamera,
   };
+}
+
+interface LsblkNode {
+  name?: string;
+  path?: string;
+  size?: number | string;
+  fstype?: string | null;
+  label?: string | null;
+  mountpoint?: string | null;
+  model?: string | null;
+  type?: string;
+  tran?: string | null;
+  rm?: boolean | number;
+  ro?: boolean | number;
+  children?: LsblkNode[];
+}
+
+const IGNORED_MOUNT_PREFIXES = ['/boot', '/snap/', '/dev', '/proc', '/sys', '/run'];
+
+function isWritableDir(target: string): boolean {
+  try {
+    fs.accessSync(target, fs.constants.W_OK | fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function buildMountHint(node: LsblkNode, devPath: string, hasFs: boolean): string {
+  const safeName = (node.name || 'disco').replace(/[^a-zA-Z0-9_-]/g, '');
+  const targetMount = `/mnt/domushub-${safeName}`;
+  if (!hasFs) {
+    return `sudo mkfs.ext4 -L domushub ${devPath} && sudo mkdir -p ${targetMount} && sudo mount ${devPath} ${targetMount} && sudo chown -R $USER:$USER ${targetMount}`;
+  }
+  return `sudo mkdir -p ${targetMount} && sudo mount ${devPath} ${targetMount} && sudo chown -R $USER:$USER ${targetMount}`;
+}
+
+function buildFallbackCurrentDisk(currentDir: string): DetectedStorageDisk {
+  let totalBytes = 0;
+  let freeBytes = 0;
+  const checkPath = fs.existsSync(currentDir) ? currentDir : path.dirname(currentDir);
+  try {
+    const stat = fs.statfsSync(checkPath);
+    totalBytes = Number(stat.blocks) * Number(stat.bsize);
+    freeBytes = Number(stat.bavail) * Number(stat.bsize);
+  } catch {
+    // ignore
+  }
+  return {
+    id: 'current-fs',
+    name: 'Sistema atual',
+    devicePath: '/',
+    model: 'Disco principal do servidor',
+    label: '',
+    fstype: 'auto',
+    transport: '',
+    removable: false,
+    readonly: false,
+    type: 'part',
+    mounted: true,
+    mountpoint: '/',
+    suggestedDir: DEFAULT_RECORDINGS_DIR,
+    totalBytes,
+    freeBytes,
+    usedBytes: Math.max(0, totalBytes - freeBytes),
+    writable: isWritableDir(checkPath),
+    isSystemRoot: true,
+    isCurrent: true,
+    mountHint: null,
+  };
+}
+
+function detectServerStorageDisks(): Promise<DetectedStorageDisk[]> {
+  const currentDir = path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR);
+
+  return new Promise((resolve) => {
+    execFile(
+      'lsblk',
+      ['-J', '-b', '-o', 'NAME,PATH,SIZE,FSTYPE,LABEL,MOUNTPOINT,MODEL,TYPE,TRAN,RM,RO'],
+      {timeout: 5000},
+      (err, stdout) => {
+        if (err || !stdout) {
+          resolve([buildFallbackCurrentDisk(currentDir)]);
+          return;
+        }
+
+        const results: DetectedStorageDisk[] = [];
+        try {
+          const parsed = JSON.parse(stdout) as {blockdevices?: LsblkNode[]};
+          const visit = (node: LsblkNode, parentModel: string, parentTran: string, parentRm: boolean) => {
+            const nodeType = String(node.type || '').toLowerCase();
+            if (nodeType === 'loop' || nodeType === 'ram' || nodeType === 'rom' || nodeType === 'zram') {
+              return;
+            }
+            const model = String(node.model || parentModel || '').trim();
+            const tran = String(node.tran || parentTran || '').trim().toUpperCase();
+            const removable = Boolean(node.rm) || parentRm;
+            const children = Array.isArray(node.children) ? node.children : [];
+
+            if (children.length > 0) {
+              for (const child of children) {
+                visit(child, model, tran, removable);
+              }
+              return;
+            }
+
+            const fstype = String(node.fstype || '').trim();
+            if (fstype.toLowerCase() === 'swap' || fstype.toLowerCase() === 'squashfs') {
+              return;
+            }
+
+            const devPath = String(node.path || `/dev/${node.name || ''}`);
+            const sizeBytes = Number(node.size) || 0;
+            const mountpoint = node.mountpoint ? String(node.mountpoint) : null;
+            const mounted = Boolean(mountpoint);
+
+            if (
+              mountpoint &&
+              IGNORED_MOUNT_PREFIXES.some((prefix) => mountpoint === prefix || mountpoint.startsWith(prefix))
+            ) {
+              return;
+            }
+
+            if (sizeBytes > 0 && sizeBytes < 256 * 1024 * 1024) {
+              return;
+            }
+
+            let totalBytes = sizeBytes;
+            let freeBytes = 0;
+            let usedBytes = 0;
+            let writable = false;
+            const isSystemRoot = mountpoint === '/';
+            let isCurrent = false;
+            let suggestedDir: string | null = null;
+            let mountHint: string | null = null;
+
+            if (mounted && mountpoint) {
+              try {
+                const stat = fs.statfsSync(mountpoint);
+                totalBytes = Number(stat.blocks) * Number(stat.bsize);
+                freeBytes = Number(stat.bavail) * Number(stat.bsize);
+                usedBytes = Math.max(0, totalBytes - freeBytes);
+              } catch {
+                // keep lsblk size
+              }
+              writable = !Boolean(node.ro) && isWritableDir(mountpoint);
+              suggestedDir = isSystemRoot ? DEFAULT_RECORDINGS_DIR : path.join(mountpoint, 'domushub-recordings');
+              if (isSystemRoot) {
+                isCurrent =
+                  currentDir === DEFAULT_RECORDINGS_DIR ||
+                  !results.some((r) => r.isCurrent);
+              } else {
+                isCurrent = currentDir === mountpoint || currentDir.startsWith(mountpoint + path.sep);
+              }
+              if (!writable && !Boolean(node.ro)) {
+                mountHint = `sudo mkdir -p "${suggestedDir}" && sudo chown -R $USER:$USER "${suggestedDir}"`;
+              }
+            } else {
+              mountHint = buildMountHint(node, devPath, Boolean(fstype));
+            }
+
+            results.push({
+              id: devPath.replace(/[^a-zA-Z0-9_-]/g, '_'),
+              name: String(node.name || devPath),
+              devicePath: devPath,
+              model: model || (removable ? 'Unidade Externa USB' : 'Disco Interno'),
+              label: String(node.label || '').trim(),
+              fstype: fstype || 'não formatado',
+              transport: tran || (removable ? 'USB' : ''),
+              removable,
+              readonly: Boolean(node.ro),
+              type: nodeType || 'part',
+              mounted,
+              mountpoint,
+              suggestedDir,
+              totalBytes,
+              freeBytes,
+              usedBytes,
+              writable,
+              isSystemRoot,
+              isCurrent,
+              mountHint,
+            });
+          };
+
+          for (const dev of parsed.blockdevices ?? []) {
+            visit(dev, '', '', false);
+          }
+
+          const matchedNonRoot = results.filter((d) => !d.isSystemRoot && d.isCurrent);
+          if (matchedNonRoot.length > 0) {
+            let best = matchedNonRoot[0];
+            for (const cand of matchedNonRoot) {
+              if ((cand.mountpoint?.length ?? 0) > (best.mountpoint?.length ?? 0)) {
+                best = cand;
+              }
+            }
+            for (const d of results) {
+              d.isCurrent = d === best;
+            }
+          } else {
+            for (const d of results) {
+              d.isCurrent = d.isSystemRoot;
+            }
+          }
+        } catch {
+          // ignore parse error
+        }
+
+        if (results.length === 0) {
+          resolve([buildFallbackCurrentDisk(currentDir)]);
+          return;
+        }
+        resolve(results);
+      },
+    );
+  });
 }
 
 function formatBytes(bytes: number): string {
@@ -3002,9 +3220,95 @@ async function startServer(): Promise<void> {
     });
   });
 
+  app.get('/api/storage/disks', async (_req, res) => {
+    const disks = await detectServerStorageDisks();
+    res.json({
+      scannedAt: nowIso(),
+      currentDir: path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR),
+      disks,
+    });
+  });
+
+  app.post('/api/storage/disks/use', async (req, res) => {
+    const requestedMount = typeof req.body?.mountpoint === 'string' ? req.body.mountpoint.trim() : '';
+    const autoAdjustQuota = Boolean(req.body?.autoAdjustQuota);
+    if (!requestedMount) {
+      res.status(400).json({error: 'Informe o ponto de montagem do disco.'});
+      return;
+    }
+
+    const disks = await detectServerStorageDisks();
+    const target = disks.find((d) => d.mounted && d.mountpoint === requestedMount);
+    if (!target || !target.mountpoint) {
+      res.status(404).json({error: 'Disco selecionado não está montado ou não foi encontrado no servidor.'});
+      return;
+    }
+    if (target.readonly) {
+      res.status(400).json({error: 'Este disco está montado como somente leitura.'});
+      return;
+    }
+
+    const subDirRaw =
+      typeof req.body?.subDir === 'string' && req.body.subDir.trim()
+        ? req.body.subDir.trim().replace(/[^a-zA-Z0-9._-]/g, '')
+        : '';
+    const nextDir = target.isSystemRoot
+      ? subDirRaw
+        ? path.resolve(__dirname, subDirRaw)
+        : DEFAULT_RECORDINGS_DIR
+      : path.join(target.mountpoint, subDirRaw || 'domushub-recordings');
+
+    if (FORBIDDEN_RECORDING_DIRS.has(nextDir)) {
+      res.status(400).json({error: 'Diretório não permitido para gravações.'});
+      return;
+    }
+
+    try {
+      if (!fs.existsSync(nextDir)) {
+        fs.mkdirSync(nextDir, {recursive: true});
+      }
+      const probeFile = path.join(nextDir, `.domushub-write-test-${Date.now()}`);
+      fs.writeFileSync(probeFile, 'ok');
+      fs.unlinkSync(probeFile);
+    } catch {
+      res.status(403).json({
+        error: `Sem permissão de escrita em "${nextDir}". Rode no SSH: sudo mkdir -p "${nextDir}" && sudo chown -R $USER:$USER "${nextDir}"`,
+      });
+      return;
+    }
+
+    const cfg = hubState.storageConfig;
+    const prevDir = cfg.recordingsDir;
+    cfg.recordingsDir = nextDir;
+
+    if (autoAdjustQuota && target.totalBytes > 0) {
+      const availableGb = Math.floor((target.totalBytes * 0.85) / BYTES_PER_GB);
+      if (availableGb >= 1) {
+        cfg.totalQuotaGb = availableGb;
+      }
+    }
+
+    if (prevDir !== nextDir) {
+      stopAllRecorders();
+      for (const cam of hubState.cameras) {
+        syncCameraRecorder(cam);
+      }
+    }
+
+    const log = appendLog(
+      'Armazenamento',
+      'Disco',
+      `Disco alterado para ${target.model} (${target.devicePath})`,
+      `${nextDir} · cota=${cfg.totalQuotaGb} GB`,
+    );
+    broadcastStateUpdate(log);
+    res.json({config: cfg, disk: getStorageDiskStatus()});
+  });
+
   app.patch('/api/storage/config', (req, res) => {
     const body = req.body ?? {};
     const cfg = hubState.storageConfig;
+    const previousDir = cfg.recordingsDir;
 
     if (typeof body.recordingsDir === 'string' && body.recordingsDir.trim()) {
       const candidate = path.resolve(body.recordingsDir.trim());
@@ -3036,6 +3340,13 @@ async function startServer(): Promise<void> {
     }
     if (typeof body.cleanupIntervalMinutes === 'number' && Number.isFinite(body.cleanupIntervalMinutes)) {
       cfg.cleanupIntervalMinutes = Math.max(1, Math.min(1440, Math.round(body.cleanupIntervalMinutes)));
+    }
+
+    if (previousDir !== cfg.recordingsDir) {
+      stopAllRecorders();
+      for (const cam of hubState.cameras) {
+        syncCameraRecorder(cam);
+      }
     }
 
     const log = appendLog(

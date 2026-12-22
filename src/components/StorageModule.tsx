@@ -1,10 +1,33 @@
-import {AlertTriangle, Check, Film, HardDrive, RefreshCw, Repeat, Save, Trash2} from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Film,
+  HardDrive,
+  Plus,
+  RefreshCw,
+  Repeat,
+  Save,
+  Trash2,
+} from 'lucide-react';
 import {useCallback, useEffect, useState} from 'react';
-import type {CameraStorageUsage, StorageConfig, StorageStatusResponse} from '../types/hub';
+import type {
+  CameraStorageUsage,
+  DetectedStorageDisk,
+  StorageConfig,
+  StorageDisksResponse,
+  StorageStatusResponse,
+} from '../types/hub';
 
 interface StorageModuleProps {
   busyIds: Record<string, boolean>;
   onFetchStatus: () => Promise<StorageStatusResponse>;
+  onFetchDisks: () => Promise<StorageDisksResponse>;
+  onUseDisk: (payload: {
+    mountpoint: string;
+    subDir?: string;
+    autoAdjustQuota?: boolean;
+  }) => Promise<StorageStatusResponse>;
   onUpdateConfig: (payload: Partial<StorageConfig>) => Promise<StorageStatusResponse>;
   onUpdateCameraStorage: (
     id: string,
@@ -46,6 +69,8 @@ function estimateDaysForQuota(quotaGb: number): string {
 export function StorageModule({
   busyIds,
   onFetchStatus,
+  onFetchDisks,
+  onUseDisk,
   onUpdateConfig,
   onUpdateCameraStorage,
   onRunCleanup,
@@ -53,6 +78,10 @@ export function StorageModule({
   onViewCameraRecordings,
 }: StorageModuleProps) {
   const [status, setStatus] = useState<StorageStatusResponse | null>(null);
+  const [disks, setDisks] = useState<DetectedStorageDisk[]>([]);
+  const [scanningDisks, setScanningDisks] = useState(false);
+  const [autoAdjustQuota, setAutoAdjustQuota] = useState(true);
+  const [copiedDiskId, setCopiedDiskId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -98,13 +127,52 @@ export function StorageModule({
     }
   }, [onFetchStatus, syncDraftsFromStatus]);
 
+  const scanDisks = useCallback(async () => {
+    setScanningDisks(true);
+    try {
+      const res = await onFetchDisks();
+      setDisks(res.disks);
+    } catch {
+      // ignore optional scan error if lsblk unavailable
+    } finally {
+      setScanningDisks(false);
+    }
+  }, [onFetchDisks]);
+
   useEffect(() => {
-    loadStatus();
-  }, [loadStatus]);
+    void loadStatus();
+    void scanDisks();
+  }, [loadStatus, scanDisks]);
 
   const showToast = (msg: string) => {
     setFeedback(msg);
     window.setTimeout(() => setFeedback(null), 3200);
+  };
+
+  const handleUseDisk = async (diskItem: DetectedStorageDisk) => {
+    if (!diskItem.mountpoint) return;
+    setLoadError(null);
+    try {
+      const res = await onUseDisk({
+        mountpoint: diskItem.mountpoint,
+        autoAdjustQuota,
+      });
+      syncDraftsFromStatus(res);
+      await scanDisks();
+      showToast(
+        `Monitoramento agora gravando em "${diskItem.model}" (${res.config.recordingsDir}).`,
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Falha ao ativar o disco selecionado');
+    }
+  };
+
+  const handleCopyCommand = (diskId: string, cmd: string) => {
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(cmd);
+    }
+    setCopiedDiskId(diskId);
+    window.setTimeout(() => setCopiedDiskId((prev) => (prev === diskId ? null : prev)), 2000);
   };
 
   const handleSaveGlobalConfig = async (e: React.FormEvent) => {
@@ -366,6 +434,171 @@ export function StorageModule({
           )}
         </div>
       )}
+
+      {/* Discos conectados no servidor (adicionar/trocar HD ou SSD) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 space-y-4 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Discos do Servidor (Adicionar / Trocar HD ou SSD)
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Plugou um novo HD/SSD ou pendrive? Clique em detectar para usá-lo nas gravações — os
+              gravadores mudam automaticamente para o novo disco.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-400">
+              <input
+                type="checkbox"
+                checked={autoAdjustQuota}
+                onChange={(e) => setAutoAdjustQuota(e.target.checked)}
+              />
+              Ajustar cota para 85% do disco
+            </label>
+            <button
+              type="button"
+              disabled={scanningDisks}
+              onClick={() => void scanDisks()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-slate-200"
+            >
+              {scanningDisks ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              {scanningDisks ? 'Detectando...' : 'Detectar Novo Disco'}
+            </button>
+          </div>
+        </div>
+
+        {disks.length === 0 ? (
+          <p className="rounded-lg border border-dashed border-slate-200 py-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            Nenhum disco adicional listado ainda. Clique em <strong>Detectar Novo Disco</strong>.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            {disks.map((d) => {
+              const usedPct =
+                d.totalBytes > 0 ? Math.min(100, (d.usedBytes / d.totalBytes) * 100) : 0;
+              const isActivating = Boolean(busyIds['storage-disk-use']);
+              const canActivate = d.mounted && !d.readonly && !d.isCurrent;
+
+              return (
+                <div
+                  key={d.id}
+                  className={`flex flex-col justify-between gap-3 rounded-xl border p-4 ${
+                    d.isCurrent
+                      ? 'border-emerald-300 bg-emerald-50/40 dark:border-emerald-800/80 dark:bg-emerald-950/20'
+                      : 'border-slate-200 bg-slate-50/40 dark:border-slate-800 dark:bg-slate-950/40'
+                  }`}
+                >
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          <HardDrive className="h-4 w-4 shrink-0 text-slate-500" />
+                          <span className="truncate">
+                            {d.model}
+                            {d.label ? ` (${d.label})` : ''}
+                          </span>
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {d.devicePath} · {d.fstype}
+                          {d.transport ? ` · ${d.transport}` : ''}
+                          {d.mountpoint ? ` · ${d.mountpoint}` : ''}
+                        </p>
+                      </div>
+
+                      <span
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap shrink-0 ${
+                          d.isCurrent
+                            ? 'bg-emerald-600 text-white'
+                            : d.mounted && !d.readonly && d.writable
+                              ? 'bg-slate-900/10 text-slate-800 dark:bg-slate-100/10 dark:text-slate-200'
+                              : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                        }`}
+                      >
+                        {d.isCurrent
+                          ? 'Em uso'
+                          : !d.mounted
+                            ? 'Não montado'
+                            : d.readonly
+                              ? 'Somente leitura'
+                              : !d.writable
+                                ? 'Sem permissão'
+                                : 'Disponível'}
+                      </span>
+                    </div>
+
+                    {d.mounted ? (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                          <span>Livre: {formatBytes(d.freeBytes)}</span>
+                          <span>Total: {formatBytes(d.totalBytes)}</span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div
+                            className={`h-full ${d.isCurrent ? 'bg-emerald-600' : 'bg-slate-700 dark:bg-slate-300'}`}
+                            style={{width: `${usedPct}%`}}
+                          />
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="font-mono text-xs text-slate-600 tabular-nums dark:text-slate-400">
+                        Capacidade: {formatBytes(d.totalBytes)}
+                      </p>
+                    )}
+
+                    {d.mountHint && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 space-y-1.5 dark:border-amber-900/60 dark:bg-amber-950/40">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                            {!d.mounted
+                              ? 'Para montar no servidor (SSH) e depois detectar novamente:'
+                              : 'Para liberar permissão de gravação (SSH):'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyCommand(d.id, d.mountHint!)}
+                            className="inline-flex items-center gap-1 rounded bg-amber-900/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-900 hover:bg-amber-900/20 whitespace-nowrap dark:bg-amber-200/10 dark:text-amber-200"
+                          >
+                            {copiedDiskId === d.id ? (
+                              <Check className="h-3 w-3" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                            {copiedDiskId === d.id ? 'Copiado' : 'Copiar'}
+                          </button>
+                        </div>
+                        <code className="block overflow-x-auto font-mono text-[10px] text-amber-950 dark:text-amber-100">
+                          {d.mountHint}
+                        </code>
+                      </div>
+                    )}
+                  </div>
+
+                  {canActivate && (
+                    <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
+                      <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                        Pasta: {d.suggestedDir}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isActivating}
+                        onClick={() => void handleUseDisk(d)}
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap shrink-0"
+                      >
+                        {isActivating ? 'Ativando...' : 'Usar este disco'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       {/* Mapa de alocação visual */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">

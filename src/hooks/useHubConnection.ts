@@ -10,6 +10,7 @@ import type {
   RecordingsListResponse,
   RoutineRule,
   StorageConfig,
+  StorageDisksResponse,
   StorageStatusResponse,
 } from '../types/hub';
 
@@ -370,6 +371,37 @@ export function useHubConnection(customBaseUrl: string) {
     return (await res.json()) as StorageStatusResponse;
   }, [buildHttpUrl]);
 
+  const fetchAvailableDisks = useCallback(async (): Promise<StorageDisksResponse> => {
+    const res = await fetch(buildHttpUrl('/api/storage/disks'));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as StorageDisksResponse;
+  }, [buildHttpUrl]);
+
+  const activateStorageDisk = useCallback(
+    async (payload: {
+      mountpoint: string;
+      subDir?: string;
+      autoAdjustQuota?: boolean;
+    }): Promise<StorageStatusResponse> => {
+      setBusy('storage-disk-use', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/storage/disks/use'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {error?: string};
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      } finally {
+        setBusy('storage-disk-use', false);
+      }
+    },
+    [buildHttpUrl],
+  );
+
   const updateStorageConfig = useCallback(
     (payload: Partial<StorageConfig>): Promise<StorageStatusResponse> =>
       sendRest('storage-config', '/api/storage/config', 'PATCH', payload),
@@ -578,6 +610,8 @@ export function useHubConnection(customBaseUrl: string) {
     getSuggestedSubnet,
     scanCamerasOnLan,
     fetchStorageStatus,
+    fetchAvailableDisks,
+    activateStorageDisk,
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,
