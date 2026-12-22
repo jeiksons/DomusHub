@@ -605,8 +605,79 @@ function normalizeRtspUrl(raw: string): string {
   return `${scheme}${encodeURIComponent(decodeSafe(user))}:${encodeURIComponent(decodeSafe(pass))}@${hostPort}${pathPart}`;
 }
 
+function splitRtspUrl(raw: string): {
+  scheme: string;
+  user: string;
+  pass: string | null;
+  hostPort: string;
+  pathPart: string;
+} | null {
+  const trimmed = raw.trim();
+  const match = /^(rtsps?:\/\/)(.+)$/i.exec(trimmed);
+  if (!match) return null;
+  const scheme = match[1];
+  const rest = match[2];
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
+  const lastAt = authority.lastIndexOf('@');
+  if (lastAt === -1) return null;
+  const userInfo = authority.slice(0, lastAt);
+  const hostPort = authority.slice(lastAt + 1);
+  const colonIdx = userInfo.indexOf(':');
+  if (colonIdx === -1) {
+    return {scheme, user: userInfo, pass: null, hostPort, pathPart};
+  }
+  return {
+    scheme,
+    user: userInfo.slice(0, colonIdx),
+    pass: userInfo.slice(colonIdx + 1),
+    hostPort,
+    pathPart,
+  };
+}
+
+function maskRtspUrl(raw: string): string {
+  const parts = splitRtspUrl(raw);
+  if (!parts || parts.pass === null) return raw;
+  return `${parts.scheme}${parts.user}:****@${parts.hostPort}${parts.pathPart}`;
+}
+
 function maskRtspSecrets(text: string): string {
-  return text.replace(/(rtsps?:\/\/[^:/\s]+:)([^@\s]+)(@)/gi, '$1****$3');
+  return text.replace(/rtsps?:\/\/[^\s"'<>]+/gi, (url) => maskRtspUrl(url));
+}
+
+function mergeRtspUrlKeepingPassword(existingUrl: string, incomingUrl: string): string {
+  const incoming = splitRtspUrl(incomingUrl);
+  const existing = splitRtspUrl(existingUrl);
+  if (!incoming || incoming.pass !== '****' || !existing || existing.pass === null || existing.pass === '****') {
+    return incomingUrl.trim();
+  }
+  return `${incoming.scheme}${incoming.user}:${existing.pass}@${incoming.hostPort}${incoming.pathPart}`;
+}
+
+function isConfiguredRtspUrl(raw: string): boolean {
+  return isValidRtspUrl(raw) && !raw.includes('****');
+}
+
+function sanitizeCameraForClient(cam: CameraDevice): CameraDevice {
+  return {
+    ...cam,
+    rtspUrl: maskRtspUrl(cam.rtspUrl),
+    hasCredentials: isConfiguredRtspUrl(cam.rtspUrl),
+  };
+}
+
+function sanitizeStateForClient(state: HubState): HubState {
+  return {
+    ...state,
+    cameras: state.cameras.map(sanitizeCameraForClient),
+    logs: state.logs.map((entry) => ({
+      ...entry,
+      message: maskRtspSecrets(entry.message),
+      payload: maskRtspSecrets(entry.payload),
+    })),
+  };
 }
 
 function syncCameraRecorder(cam: CameraDevice): void {
@@ -1456,6 +1527,11 @@ function loadState(): HubState {
           retentionDays: typeof cam.retentionDays === 'number' ? cam.retentionDays : 7,
           loopRecording: typeof cam.loopRecording === 'boolean' ? cam.loopRecording : true,
         }));
+        parsed.logs = (parsed.logs ?? []).map((entry) => ({
+          ...entry,
+          message: maskRtspSecrets(entry.message),
+          payload: maskRtspSecrets(entry.payload),
+        }));
         return parsed;
       }
     } catch {
@@ -1486,8 +1562,8 @@ function appendLog(
     timestamp: nowIso(),
     module,
     protocol,
-    message,
-    payload,
+    message: maskRtspSecrets(message),
+    payload: maskRtspSecrets(payload),
   };
   hubState.logs = [entry, ...hubState.logs].slice(0, 60);
   return entry;
@@ -1506,7 +1582,7 @@ function broadcastEvent(type: string, data: unknown): void {
 
 function broadcastStateUpdate(logEntry?: HubLogEntry): void {
   saveState(hubState);
-  broadcastEvent('state:updated', {state: hubState, log: logEntry ?? null});
+  broadcastEvent('state:updated', {state: sanitizeStateForClient(hubState), log: logEntry ?? null});
 }
 
 function applyClimateCommand(id: string, body: Record<string, unknown>): ClimateDevice | null {
@@ -1691,7 +1767,7 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/state', (_req, res) => {
-    res.json(hubState);
+    res.json(sanitizeStateForClient(hubState));
   });
 
   app.get('/api/rules.json', (_req, res) => {
@@ -1851,14 +1927,16 @@ async function startServer(): Promise<void> {
     if (typeof body.motionDetection === 'boolean') cam.motionDetection = body.motionDetection;
     if (typeof body.recording === 'boolean') cam.recording = body.recording;
     const previousRtsp = cam.rtspUrl;
-    if (typeof body.rtspUrl === 'string' && body.rtspUrl.trim()) cam.rtspUrl = body.rtspUrl.trim();
+    if (typeof body.rtspUrl === 'string' && body.rtspUrl.trim()) {
+      cam.rtspUrl = mergeRtspUrlKeepingPassword(cam.rtspUrl, body.rtspUrl.trim());
+    }
     cam.lastSnapshotAt = nowIso();
 
     const log = appendLog(
       'Câmeras',
       cam.streamMode.toUpperCase(),
       `Câmera ${cam.name} atualizada (${cam.streamMode.toUpperCase()})`,
-      cam.rtspUrl,
+      maskRtspUrl(cam.rtspUrl),
     );
     if (previousRtsp !== cam.rtspUrl) {
       preferredTransport.delete(cam.id);
@@ -1867,7 +1945,7 @@ async function startServer(): Promise<void> {
     }
     syncCameraRecorder(cam);
     broadcastStateUpdate(log);
-    res.json(cam);
+    res.json(sanitizeCameraForClient(cam));
   });
 
   app.use('/streams', express.static(STREAMS_DIR));
@@ -2028,7 +2106,7 @@ async function startServer(): Promise<void> {
       `${cam.resolution} · ${cam.lastSnapshotAt}`,
     );
     broadcastStateUpdate(log);
-    res.json(cam);
+    res.json(sanitizeCameraForClient(cam));
   });
 
   app.post('/api/cameras', async (req, res) => {
@@ -2083,9 +2161,9 @@ async function startServer(): Promise<void> {
 
     hubState.cameras.push(cam);
     syncCameraRecorder(cam);
-    const log = appendLog('Câmeras', streamMode.toUpperCase(), `Nova câmera "${name}" cadastrada`, rtspUrl);
+    const log = appendLog('Câmeras', streamMode.toUpperCase(), `Nova câmera "${name}" cadastrada`, maskRtspUrl(rtspUrl));
     broadcastStateUpdate(log);
-    res.status(201).json(cam);
+    res.status(201).json(sanitizeCameraForClient(cam));
   });
 
   // Storage & loop recording quota routes
@@ -2166,7 +2244,7 @@ async function startServer(): Promise<void> {
       cam.id,
     );
     broadcastStateUpdate(log);
-    res.json({camera: cam, disk: getStorageDiskStatus()});
+    res.json({camera: sanitizeCameraForClient(cam), disk: getStorageDiskStatus()});
   });
 
   app.post('/api/storage/cleanup', (_req, res) => {
@@ -2590,7 +2668,7 @@ async function startServer(): Promise<void> {
       res.status(404).json({error: 'Rotina não encontrada'});
       return;
     }
-    res.json({executed, state: hubState});
+    res.json({executed, state: sanitizeStateForClient(hubState)});
   });
 
   // Frontend serving (Vite dev middleware or static dist/)
@@ -2614,7 +2692,7 @@ async function startServer(): Promise<void> {
 
   wss.on('connection', (ws) => {
     wsClients.add(ws);
-    ws.send(JSON.stringify({type: 'state:init', data: {state: hubState}, timestamp: nowIso()}));
+    ws.send(JSON.stringify({type: 'state:init', data: {state: sanitizeStateForClient(hubState)}, timestamp: nowIso()}));
 
     ws.on('message', (raw) => {
       try {

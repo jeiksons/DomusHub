@@ -81,6 +81,7 @@ export interface CameraDevice {
   quotaGb?: number;
   retentionDays?: number;
   loopRecording?: boolean;
+  hasCredentials?: boolean;
 }
 
 export interface StorageConfig {

@@ -72,6 +72,28 @@ function isRealRtspUrl(url: string): boolean {
   return /^rtsps?:\/\//i.test(url) && !url.includes('****');
 }
 
+function isRealRtspCamera(cam: CameraDevice): boolean {
+  if (typeof cam.hasCredentials === 'boolean') return cam.hasCredentials;
+  return isRealRtspUrl(cam.rtspUrl);
+}
+
+function maskRtspUrlDisplay(raw: string): string {
+  const trimmed = raw.trim();
+  const match = /^(rtsps?:\/\/)(.+)$/i.exec(trimmed);
+  if (!match) return raw;
+  const [, scheme, rest] = match;
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  const pathPart = slashIdx === -1 ? '' : rest.slice(slashIdx);
+  const lastAt = authority.lastIndexOf('@');
+  if (lastAt === -1) return raw;
+  const userInfo = authority.slice(0, lastAt);
+  const hostPort = authority.slice(lastAt + 1);
+  const colonIdx = userInfo.indexOf(':');
+  if (colonIdx === -1) return raw;
+  return `${scheme}${userInfo.slice(0, colonIdx)}:****@${hostPort}${pathPart}`;
+}
+
 export function CamerasModule({
   cameras,
   busyIds,
@@ -129,7 +151,7 @@ export function CamerasModule({
   // Auto-refresh para câmeras em modo Snapshots (a cada 3 segundos)
   useEffect(() => {
     const hasRealSnapshotCam = cameras.some(
-      (c) => c.streamMode === 'snapshot' && isRealRtspUrl(c.rtspUrl),
+      (c) => c.streamMode === 'snapshot' && isRealRtspCamera(c),
     );
     if (!hasRealSnapshotCam) return;
     const timer = window.setInterval(() => {
@@ -165,7 +187,7 @@ export function CamerasModule({
   useEffect(() => {
     if (!onGetStreamStatus) return;
     const liveCams = cameras.filter(
-      (c) => c.streamMode !== 'snapshot' && isRealRtspUrl(c.rtspUrl),
+      (c) => c.streamMode !== 'snapshot' && isRealRtspCamera(c),
     );
     if (liveCams.length === 0) return;
 
@@ -193,7 +215,7 @@ export function CamerasModule({
   }, [cameras, onGetStreamStatus]);
 
   const getFeedSrc = (cam: CameraDevice): {src: string; isLiveStream: boolean; isAutoSnapshot: boolean} => {
-    const real = isRealRtspUrl(cam.rtspUrl);
+    const real = isRealRtspCamera(cam);
     if (real && cam.streamMode !== 'snapshot') {
       if (liveFailed[cam.id]) {
         return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
@@ -449,43 +471,49 @@ export function CamerasModule({
 
                     <div className="mt-3">
                       {isEditingRtsp ? (
-                        <div className="flex items-center gap-2">
-                          <input
-                            type="text"
-                            value={rtspDraft}
-                            onChange={(e) => setRtspDraft(e.target.value)}
-                            className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onUpdateConfig(cam.id, {rtspUrl: rtspDraft});
-                              setLiveFailed((prev) => {
-                                const next = {...prev};
-                                delete next[cam.id];
-                                return next;
-                              });
-                              setLiveRetryKeys((prev) => ({
-                                ...prev,
-                                [cam.id]: (prev[cam.id] ?? 0) + 1,
-                              }));
-                              setEditingRtspId(null);
-                            }}
-                            className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap dark:bg-slate-100 dark:text-slate-900"
-                          >
-                            Salvar
-                          </button>
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="text"
+                              value={rtspDraft}
+                              onChange={(e) => setRtspDraft(e.target.value)}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onUpdateConfig(cam.id, {rtspUrl: rtspDraft});
+                                setLiveFailed((prev) => {
+                                  const next = {...prev};
+                                  delete next[cam.id];
+                                  return next;
+                                });
+                                setLiveRetryKeys((prev) => ({
+                                  ...prev,
+                                  [cam.id]: (prev[cam.id] ?? 0) + 1,
+                                }));
+                                setEditingRtspId(null);
+                              }}
+                              className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap dark:bg-slate-100 dark:text-slate-900"
+                            >
+                              Salvar
+                            </button>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400">
+                            Mantenha <span className="font-mono">****</span> para preservar a senha
+                            atual ou digite a nova senha.
+                          </p>
                         </div>
                       ) : (
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono text-xs text-slate-500 truncate dark:text-slate-400">
-                            {cam.rtspUrl}
+                            {maskRtspUrlDisplay(cam.rtspUrl)}
                           </span>
                           <button
                             type="button"
                             onClick={() => {
                               setEditingRtspId(cam.id);
-                              setRtspDraft(cam.rtspUrl);
+                              setRtspDraft(maskRtspUrlDisplay(cam.rtspUrl));
                             }}
                             className="text-xs font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap shrink-0 dark:text-slate-400 dark:hover:text-slate-100"
                           >
@@ -911,7 +939,7 @@ export function CamerasModule({
               />
               <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent" />
               <div className="absolute bottom-4 left-5 right-5 flex items-center justify-between text-xs font-mono text-white">
-                <span>{fullscreenCam.rtspUrl}</span>
+                <span>{maskRtspUrlDisplay(fullscreenCam.rtspUrl)}</span>
                 <span className="tabular-nums">{clockText}</span>
               </div>
             </div>
