@@ -10,6 +10,7 @@ import {fileURLToPath} from 'url';
 import {WebSocket, WebSocketServer} from 'ws';
 import type {
   CameraDevice,
+  CameraRecordingHealth,
   CameraStorageUsage,
   ClimateDevice,
   DetectedStorageDisk,
@@ -1027,9 +1028,76 @@ function isConfiguredRtspUrl(raw: string): boolean {
   return isValidRtspUrl(raw) && !raw.includes('****');
 }
 
+const lastCameraHealthSig = new Map<string, string>();
+
+function getCameraHealthSnapshot(cam: CameraDevice): {
+  online: boolean;
+  recordingHealth: CameraRecordingHealth;
+  lastRecordedAt: string | null;
+  recordingError: string | null;
+} {
+  const now = Date.now();
+  const configured = isConfiguredRtspUrl(cam.rtspUrl);
+  if (!configured) {
+    return {
+      online: Boolean(cam.online),
+      recordingHealth: cam.recording ? 'error' : 'paused',
+      lastRecordedAt: null,
+      recordingError: cam.recording ? 'URL RTSP não configurada' : null,
+    };
+  }
+
+  const live = liveStreams.get(cam.id);
+  const liveActive = Boolean(live && live.lastFrameAt > 0 && now - live.lastFrameAt < 15000);
+
+  const proc = activeRecorders.get(cam.id);
+  const meta = recorderMetas.get(cam.id);
+  const lastWriteMs = meta && meta.lastMtimeMs > 0 ? meta.lastMtimeMs : 0;
+  const lastGrowthMs = meta ? meta.lastGrowthAt : 0;
+  const recordingGrowing = Boolean(proc && meta && meta.lastGrowthAt > 0 && now - meta.lastGrowthAt < 65000);
+  const recordingRecentStart = Boolean(proc && meta && now - meta.startedAt < 25000);
+
+  let recordingHealth: CameraRecordingHealth = 'paused';
+  let recordingError: string | null = null;
+
+  if (!cam.recording) {
+    recordingHealth = 'paused';
+  } else if (recordingGrowing) {
+    recordingHealth = 'recording';
+  } else if (recordingRecentStart) {
+    recordingHealth = 'starting';
+  } else if (proc && meta) {
+    recordingHealth = 'stalled';
+    recordingError = meta.stderrTail
+      ? maskRtspSecrets(meta.stderrTail.split(/\r?\n/).filter(Boolean).pop() || '')
+      : 'Sem gravar novos dados há mais de 65s';
+  } else {
+    recordingHealth = 'error';
+    const rawErr = meta?.stderrTail || lastStreamErrors.get(cam.id) || '';
+    recordingError = rawErr
+      ? maskRtspSecrets(rawErr.split(/\r?\n/).filter(Boolean).pop() || '')
+      : 'Gravador aguardando reconexão';
+  }
+
+  const online = liveActive || recordingGrowing;
+  const lastRecordedAt = lastWriteMs > 0 ? new Date(lastWriteMs).toISOString() : lastGrowthMs > 0 && recordingGrowing ? new Date(lastGrowthMs).toISOString() : null;
+
+  return {
+    online,
+    recordingHealth,
+    lastRecordedAt,
+    recordingError,
+  };
+}
+
 function sanitizeCameraForClient(cam: CameraDevice): CameraDevice {
+  const health = getCameraHealthSnapshot(cam);
   return {
     ...cam,
+    online: health.online,
+    recordingHealth: health.recordingHealth,
+    lastRecordedAt: health.lastRecordedAt,
+    recordingError: health.recordingError,
     rtspUrl: maskRtspUrl(cam.rtspUrl),
     hasCredentials: isConfiguredRtspUrl(cam.rtspUrl),
   };
@@ -1329,7 +1397,7 @@ function syncCameraRecorder(cam: CameraDevice): void {
     startedAt: now,
     lastSize: latestStat.size,
     lastMtimeMs: latestStat.mtimeMs,
-    lastGrowthAt: now,
+    lastGrowthAt: 0,
     retries: prevMeta?.retries ?? 0,
     transport,
     stderrTail: '',
@@ -1409,37 +1477,46 @@ function syncCameraRecorder(cam: CameraDevice): void {
 
 function runRecorderWatchdog(): void {
   const now = Date.now();
+  let healthChanged = false;
   for (const cam of hubState.cameras) {
     const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
     const shouldRecord = cam.recording && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
-    if (!shouldRecord) continue;
-
-    const proc = activeRecorders.get(cam.id);
-    const meta = recorderMetas.get(cam.id);
-    if (!proc) {
-      if (!meta?.restartTimer) {
-        syncCameraRecorder(cam);
-      }
-      continue;
-    }
-
-    if (!meta) continue;
-    const st = getLatestCameraRecordingStat(cam.id);
-    if (st.mtimeMs > meta.lastMtimeMs || st.size !== meta.lastSize) {
-      meta.lastMtimeMs = st.mtimeMs;
-      meta.lastSize = st.size;
-      meta.lastGrowthAt = now;
-      meta.retries = 0;
-    } else if (now - meta.lastGrowthAt > 90000) {
-      // Socket RTSP travado silenciosamente há > 90s: força reconexão imediata
-      meta.transport = meta.transport === 'tcp' ? 'udp' : 'tcp';
-      console.warn(`[recorder:${cam.id}] sem gravar dados há >90s, reconectando (${meta.transport.toUpperCase()})`);
-      try {
-        proc.kill('SIGKILL');
-      } catch {
-        // ignore
+    if (shouldRecord) {
+      const proc = activeRecorders.get(cam.id);
+      const meta = recorderMetas.get(cam.id);
+      if (!proc) {
+        if (!meta?.restartTimer) {
+          syncCameraRecorder(cam);
+        }
+      } else if (meta) {
+        const st = getLatestCameraRecordingStat(cam.id);
+        if (st.mtimeMs > meta.lastMtimeMs || st.size !== meta.lastSize) {
+          meta.lastMtimeMs = st.mtimeMs;
+          meta.lastSize = st.size;
+          meta.lastGrowthAt = now;
+          meta.retries = 0;
+        } else if (now - (meta.lastGrowthAt > 0 ? meta.lastGrowthAt : meta.startedAt) > 90000) {
+          // Socket RTSP travado silenciosamente há > 90s: força reconexão imediata
+          meta.transport = meta.transport === 'tcp' ? 'udp' : 'tcp';
+          console.warn(`[recorder:${cam.id}] sem gravar dados há >90s, reconectando (${meta.transport.toUpperCase()})`);
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // ignore
+          }
+        }
       }
     }
+
+    const health = getCameraHealthSnapshot(cam);
+    const sig = `${health.online ? '1' : '0'}:${health.recordingHealth}:${health.lastRecordedAt ?? ''}`;
+    if (lastCameraHealthSig.get(cam.id) !== sig) {
+      lastCameraHealthSig.set(cam.id, sig);
+      healthChanged = true;
+    }
+  }
+  if (healthChanged) {
+    broadcastStateUpdate();
   }
 }
 

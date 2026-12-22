@@ -23,6 +23,13 @@ export function OverviewModule({
     .filter((d) => d.kind === 'outlet')
     .reduce((acc, d) => acc + (d.powerWatts ?? 0), 0);
   const activeRoutines = state.routines.filter((r) => r.enabled).length;
+  const onlineCameras = state.cameras.filter((c) => c.online).length;
+  const recordingOkCameras = state.cameras.filter(
+    (c) => c.recording && (c.recordingHealth === 'recording' || (!c.recordingHealth && c.online)),
+  ).length;
+  const recordingIssueCameras = state.cameras.filter(
+    (c) => c.recording && (c.recordingHealth === 'stalled' || c.recordingHealth === 'error'),
+  ).length;
 
   const moduleCards: Array<{
     id: NavSection;
@@ -117,10 +124,18 @@ export function OverviewModule({
         <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Câmeras RTSP</p>
           <p className="mt-2 font-display text-2xl font-semibold text-slate-900 tabular-nums dark:text-slate-100">
-            {state.cameras.filter((c) => c.online).length}/{state.cameras.length}
+            {onlineCameras}/{state.cameras.length}
           </p>
-          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            {state.cameras.filter((c) => c.recording).length} gravando em fluxo contínuo
+          <p
+            className={`mt-1 text-xs ${
+              recordingIssueCameras > 0
+                ? 'font-medium text-amber-600 dark:text-amber-400'
+                : 'text-slate-500 dark:text-slate-400'
+            }`}
+          >
+            {recordingIssueCameras > 0
+              ? `${recordingIssueCameras} com falha na gravação`
+              : `${recordingOkCameras} gravando normalmente`}
           </p>
         </div>
 
@@ -133,6 +148,131 @@ export function OverviewModule({
             {state.routines.reduce((sum, r) => sum + r.runCount, 0)} execuções registradas
           </p>
         </div>
+      </section>
+
+      {/* Status em tempo real das câmeras (online + gravação) */}
+      <section
+        aria-label="Status das Câmeras"
+        className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <Camera className="h-4 w-4 text-slate-700 dark:text-slate-300" />
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Status das Câmeras
+            </h2>
+            <span className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+              {onlineCameras}/{state.cameras.length} online · {recordingOkCameras} gravando
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigate('cameras')}
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+          >
+            Abrir câmeras
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {state.cameras.length === 0 ? (
+          <div className="px-6 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+            Nenhuma câmera cadastrada ainda. Clique em{' '}
+            <button
+              type="button"
+              onClick={() => onNavigate('cameras')}
+              className="font-medium text-slate-900 underline dark:text-slate-100"
+            >
+              Abrir câmeras
+            </button>{' '}
+            para adicionar.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[600px] text-left text-xs">
+              <thead className="border-b border-slate-100 bg-slate-50/70 text-slate-500 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-400">
+                <tr>
+                  <th className="px-6 py-2.5 font-medium">Câmera</th>
+                  <th className="px-4 py-2.5 font-medium">Conexão</th>
+                  <th className="px-4 py-2.5 font-medium">Gravação</th>
+                  <th className="px-6 py-2.5 font-medium text-right">Último registro</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {state.cameras.map((cam) => {
+                  const health =
+                    cam.recordingHealth ??
+                    (cam.recording ? (cam.online ? 'recording' : 'error') : 'paused');
+
+                  const recBadgeClass =
+                    health === 'recording'
+                      ? 'bg-emerald-600 text-white'
+                      : health === 'starting'
+                        ? 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+                        : health === 'paused'
+                          ? 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                          : 'bg-red-100 text-red-800 dark:bg-red-950/70 dark:text-red-300';
+
+                  const recLabel =
+                    health === 'recording'
+                      ? 'Gravando normalmente'
+                      : health === 'starting'
+                        ? 'Iniciando...'
+                        : health === 'paused'
+                          ? 'Pausada'
+                          : health === 'stalled'
+                            ? 'Travada / reconectando'
+                            : 'Com falha';
+
+                  return (
+                    <tr
+                      key={cam.id}
+                      onClick={() => onNavigate('cameras')}
+                      className="cursor-pointer transition-colors hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="px-6 py-3">
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                          {cam.name}
+                        </p>
+                        <p className="text-slate-500 dark:text-slate-400">
+                          {cam.room} · {cam.resolution}
+                        </p>
+                      </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                          <span
+                            className={`h-2 w-2 rounded-full ${
+                              cam.online ? 'bg-emerald-500' : 'bg-red-500'
+                            }`}
+                            aria-hidden="true"
+                          />
+                          {cam.online ? 'Online' : 'Offline'}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3">
+                        <span
+                          className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-medium whitespace-nowrap ${recBadgeClass}`}
+                        >
+                          {recLabel}
+                        </span>
+                        {(health === 'stalled' || health === 'error') && cam.recordingError && (
+                          <p className="mt-1 max-w-xs truncate font-mono text-[10px] text-red-700 dark:text-red-300">
+                            {cam.recordingError}
+                          </p>
+                        )}
+                      </td>
+                      <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
+                        {cam.lastRecordedAt
+                          ? new Date(cam.lastRecordedAt).toLocaleTimeString('pt-BR')
+                          : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </section>
 
       {/* Topologia dos 5 Módulos */}

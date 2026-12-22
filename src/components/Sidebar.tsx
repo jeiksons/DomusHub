@@ -26,10 +26,10 @@ interface SidebarProps {
 
 const NAV_ITEMS: Array<{id: NavSection; label: string; icon: typeof Home}> = [
   {id: 'overview', label: 'Visão Geral', icon: Home},
+  {id: 'cameras', label: 'Câmeras RTSP', icon: Camera},
   {id: 'climate', label: 'Clima', icon: Thermometer},
   {id: 'lighting', label: 'Iluminação e Tomadas', icon: Lightbulb},
   {id: 'media', label: 'Mídia & TV', icon: Tv},
-  {id: 'cameras', label: 'Câmeras RTSP', icon: Camera},
   {id: 'storage', label: 'Armazenamento', icon: HardDrive},
   {id: 'routines', label: 'Motor de Rotinas', icon: Workflow},
   {id: 'fastapi', label: 'Servidor FastAPI', icon: Code2},

@@ -111,6 +111,8 @@ export interface EmapFloor {
   pins: EmapCameraPin[];
 }
 
+export type CameraRecordingHealth = 'recording' | 'starting' | 'stalled' | 'paused' | 'error';
+
 export interface CameraDevice {
   id: string;
   name: string;
@@ -132,6 +134,9 @@ export interface CameraDevice {
   ptzEnabled?: boolean;
   ptzPort?: number;
   ptzPresets?: PtzPreset[];
+  recordingHealth?: CameraRecordingHealth;
+  lastRecordedAt?: string | null;
+  recordingError?: string | null;
 }
 
 export interface StorageConfig {
