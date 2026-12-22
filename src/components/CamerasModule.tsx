@@ -2,16 +2,18 @@ import {
   Camera,
   Download,
   Eye,
+  Loader2,
   Maximize2,
   Plus,
   RefreshCw,
+  Search,
   ShieldAlert,
   Trash2,
   Video,
   X,
 } from 'lucide-react';
 import {useEffect, useState} from 'react';
-import type {CameraDevice, StreamMode} from '../types/hub';
+import type {CameraDevice, CameraScanResult, StreamMode} from '../types/hub';
 
 interface CamerasModuleProps {
   cameras: CameraDevice[];
@@ -31,7 +33,16 @@ interface CamerasModuleProps {
     recording: boolean;
   }) => Promise<void>;
   onDeleteCamera: (id: string) => void;
+  onGetSuggestedSubnet: () => Promise<string>;
+  onScanNetwork: (subnet?: string) => Promise<CameraScanResult>;
 }
+
+const RTSP_PRESETS: Array<{label: string; user: string; path: string}> = [
+  {label: 'Tapo / TP-Link', user: 'usuario', path: '/stream1'},
+  {label: 'Intelbras / Dahua', user: 'admin', path: '/cam/realmonitor?channel=1&subtype=0'},
+  {label: 'Hikvision', user: 'admin', path: '/Streaming/Channels/101'},
+  {label: 'Yoosee / ICSee', user: 'admin', path: '/onvif1'},
+];
 
 const STREAM_LABELS: Record<StreamMode, string> = {
   snapshot: 'Snapshots',
@@ -49,6 +60,8 @@ export function CamerasModule({
   onCaptureSnapshot,
   onAddCamera,
   onDeleteCamera,
+  onGetSuggestedSubnet,
+  onScanNetwork,
 }: CamerasModuleProps) {
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR'),
@@ -58,9 +71,15 @@ export function CamerasModule({
   const [editingRtspId, setEditingRtspId] = useState<string | null>(null);
   const [rtspDraft, setRtspDraft] = useState<string>('');
 
+  const [showScanModal, setShowScanModal] = useState(false);
+  const [subnetInput, setSubnetInput] = useState('192.168.0');
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<CameraScanResult | null>(null);
+
   const [newName, setNewName] = useState('');
   const [newRoom, setNewRoom] = useState('Portão Social');
-  const [newRtspUrl, setNewRtspUrl] = useState('rtsp://admin:senha@192.168.1.95:554/stream1');
+  const [newRtspUrl, setNewRtspUrl] = useState('rtsp://admin:senha@192.168.0.95:554/stream1');
   const [newStreamMode, setNewStreamMode] = useState<StreamMode>('hls');
   const [newResolution, setNewResolution] = useState('1920×1080');
   const [newMotion, setNewMotion] = useState(true);
@@ -99,9 +118,47 @@ export function CamerasModule({
     onCloseAddModal();
   };
 
+  const handleOpenScanModal = async () => {
+    setShowScanModal(true);
+    setScanError(null);
+    const detected = await onGetSuggestedSubnet();
+    setSubnetInput(detected);
+  };
+
+  const handleRunScan = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setScanning(true);
+    setScanError(null);
+    try {
+      const result = await onScanNetwork(subnetInput.trim());
+      setScanResult(result);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Falha ao escanear a rede');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleUseDiscoveredCamera = (ip: string, port: number) => {
+    const lastOctet = ip.split('.')[3] ?? ip;
+    setNewName(`Câmera ${lastOctet}`);
+    setNewRtspUrl(`rtsp://admin:SENHA@${ip}:${port}/stream1`);
+    setShowScanModal(false);
+    onOpenAddModal();
+  };
+
+  const applyPresetToRtsp = (user: string, path: string) => {
+    const match = newRtspUrl.match(/@([^:/]+)(?::(\d+))?/);
+    const host = match?.[1] ?? '192.168.0.95';
+    const port = match?.[2] ?? '554';
+    const passMatch = newRtspUrl.match(/^rtsp:\/\/[^:]+:([^@]+)@/);
+    const pass = passMatch?.[1] ?? 'SENHA';
+    setNewRtspUrl(`rtsp://${user}:${pass}@${host}:${port}${path}`);
+  };
+
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Módulo Câmeras
@@ -111,8 +168,18 @@ export function CamerasModule({
             real.
           </p>
         </div>
-        <div className="text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
-          {cameras.filter((c) => c.online).length} fluxos ativos · {clockText}
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
+            {cameras.filter((c) => c.online).length} fluxos ativos · {clockText}
+          </span>
+          <button
+            type="button"
+            onClick={handleOpenScanModal}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Search className="h-3.5 w-3.5" />
+            Buscar na Rede
+          </button>
         </div>
       </div>
 
@@ -381,15 +448,28 @@ export function CamerasModule({
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   URL RTSP da câmera
                 </label>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {RTSP_PRESETS.map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => applyPresetToRtsp(preset.user, preset.path)}
+                      className="rounded-md border border-slate-200 px-2 py-1 text-xs text-slate-600 hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
                 <input
                   type="text"
                   required
                   value={newRtspUrl}
                   onChange={(e) => setNewRtspUrl(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-2 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                  Intelbras/Dahua: <span className="font-mono">/cam/realmonitor?channel=1&subtype=0</span> · Tapo/TP-Link: <span className="font-mono">/stream1</span>
+                  Substitua <span className="font-mono">SENHA</span> pela senha RTSP definida no app
+                  da câmera.
                 </p>
               </div>
 
@@ -444,6 +524,127 @@ export function CamerasModule({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showScanModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                Buscar Câmeras na Rede Local
+              </h2>
+              <button
+                type="button"
+                onClick={() => setShowScanModal(false)}
+                className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                aria-label="Fechar busca"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Varre os IPs da sub-rede local nas portas RTSP{' '}
+              <span className="font-mono">554</span> e <span className="font-mono">8554</span>.
+            </p>
+
+            <form onSubmit={handleRunScan} className="mt-4 flex items-center gap-2">
+              <div className="flex flex-1 items-center rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+                <input
+                  type="text"
+                  required
+                  value={subnetInput}
+                  onChange={(e) => setSubnetInput(e.target.value)}
+                  placeholder="192.168.0"
+                  aria-label="Sub-rede local"
+                  className="w-full bg-transparent font-mono text-sm text-slate-900 focus:outline-none dark:text-slate-100"
+                />
+                <span className="font-mono text-xs text-slate-400 shrink-0">.0/24</span>
+              </div>
+              <button
+                type="submit"
+                disabled={scanning}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap shrink-0 dark:bg-slate-100 dark:text-slate-900"
+              >
+                {scanning ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Buscando...
+                  </>
+                ) : (
+                  <>
+                    <Search className="h-3.5 w-3.5" />
+                    Escanear
+                  </>
+                )}
+              </button>
+            </form>
+
+            {scanError && (
+              <p className="mt-3 text-xs text-red-600 dark:text-red-400">{scanError}</p>
+            )}
+
+            <div className="mt-5 max-h-72 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+              {!scanResult && !scanning && (
+                <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Clique em <strong>Escanear</strong> para listar câmeras com porta RTSP aberta.
+                </p>
+              )}
+
+              {scanning && (
+                <p className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  Verificando 254 endereços em <span className="font-mono">{subnetInput}.0/24</span>
+                  ...
+                </p>
+              )}
+
+              {scanResult && !scanning && scanResult.found.length === 0 && (
+                <div className="py-6 text-center space-y-1">
+                  <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    Nenhuma porta RTSP encontrada
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Verifique se a opção RTSP/ONVIF está ativada no app da câmera e se ela está na
+                    sub-rede <span className="font-mono">{scanResult.subnet}.0/24</span>.
+                  </p>
+                </div>
+              )}
+
+              {scanResult &&
+                !scanning &&
+                scanResult.found.map((item) => (
+                  <div
+                    key={`${item.ip}:${item.port}`}
+                    className="flex items-center justify-between gap-3 py-3"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-mono text-sm font-medium text-slate-900 tabular-nums dark:text-slate-100">
+                        {item.ip}:{item.port}
+                      </p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
+                        RTSP aberta · {item.latencyMs} ms
+                        {item.alreadyAdded ? ' · Já cadastrada' : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUseDiscoveredCamera(item.ip, item.port)}
+                      className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 whitespace-nowrap shrink-0 dark:bg-slate-100 dark:text-slate-900"
+                    >
+                      Usar câmera
+                    </button>
+                  </div>
+                ))}
+            </div>
+
+            {scanResult && !scanning && (
+              <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3 text-xs text-slate-500 font-mono tabular-nums dark:border-slate-800 dark:text-slate-400">
+                <span>{scanResult.found.length} encontrada(s)</span>
+                <span>{scanResult.durationMs} ms</span>
+              </div>
+            )}
           </div>
         </div>
       )}

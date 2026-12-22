@@ -50,6 +50,8 @@ export default function App() {
     captureCameraSnapshot,
     addCameraDevice,
     deleteCameraDevice,
+    getSuggestedSubnet,
+    scanCamerasOnLan,
     createRoutine,
     updateRoutine,
     deleteRoutine,
@@ -222,6 +224,8 @@ export default function App() {
                   onCaptureSnapshot={captureCameraSnapshot}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
+                  onGetSuggestedSubnet={getSuggestedSubnet}
+                  onScanNetwork={scanCamerasOnLan}
                 />
               )}
 

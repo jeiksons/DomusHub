@@ -2,6 +2,8 @@ import {execFile} from 'child_process';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
+import net from 'net';
+import os from 'os';
 import path from 'path';
 import {fileURLToPath} from 'url';
 import {WebSocket, WebSocketServer} from 'ws';
@@ -55,6 +57,89 @@ function captureRtspSnapshot(camId: string, rtspUrl: string): Promise<string> {
         resolve(`/streams/${fileName}?t=${Date.now()}`);
       },
     );
+  });
+}
+
+function detectLocalSubnet(): string {
+  const interfaces = os.networkInterfaces();
+  const candidates: string[] = [];
+  for (const entries of Object.values(interfaces)) {
+    if (!entries) continue;
+    for (const info of entries) {
+      if (info.family !== 'IPv4' || info.internal) continue;
+      const parts = info.address.split('.');
+      if (parts.length !== 4) continue;
+      const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
+      // Prefer typical home LAN ranges over Docker bridge subnets
+      if (parts[0] === '192' && parts[1] === '168') {
+        return prefix;
+      }
+      if (parts[0] === '10') {
+        candidates.unshift(prefix);
+      } else {
+        candidates.push(prefix);
+      }
+    }
+  }
+  return candidates[0] ?? '192.168.0';
+}
+
+function isValidSubnetPrefix(raw: string): boolean {
+  const parts = raw.trim().split('.');
+  if (parts.length !== 3) return false;
+  return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+}
+
+function probeTcpPort(ip: string, port: number, timeoutMs = 450): Promise<number | null> {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    const socket = new net.Socket();
+    let settled = false;
+
+    const finish = (latency: number | null) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(latency);
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(Date.now() - start));
+    socket.once('timeout', () => finish(null));
+    socket.once('error', () => finish(null));
+    socket.connect(port, ip);
+  });
+}
+
+async function scanLanForRtspCameras(subnetPrefix: string): Promise<Array<{ip: string; port: number; latencyMs: number}>> {
+  const ports = [554, 8554];
+  const targets: Array<{ip: string; port: number}> = [];
+  for (let host = 1; host <= 254; host++) {
+    const ip = `${subnetPrefix}.${host}`;
+    for (const port of ports) {
+      targets.push({ip, port});
+    }
+  }
+
+  const found: Array<{ip: string; port: number; latencyMs: number}> = [];
+  const batchSize = 64;
+  for (let i = 0; i < targets.length; i += batchSize) {
+    const batch = targets.slice(i, i + batchSize);
+    const results = await Promise.all(
+      batch.map(async (target) => {
+        const latencyMs = await probeTcpPort(target.ip, target.port, 450);
+        return latencyMs !== null ? {...target, latencyMs} : null;
+      }),
+    );
+    for (const item of results) {
+      if (item) found.push(item);
+    }
+  }
+
+  return found.sort((a, b) => {
+    const octA = Number(a.ip.split('.')[3]);
+    const octB = Number(b.ip.split('.')[3]);
+    return octA - octB || a.port - b.port;
   });
 }
 
@@ -897,6 +982,44 @@ async function startServer(): Promise<void> {
   });
 
   app.use('/streams', express.static(STREAMS_DIR));
+
+  app.get('/api/cameras/subnet', (_req, res) => {
+    res.json({subnet: detectLocalSubnet()});
+  });
+
+  app.post('/api/cameras/scan', async (req, res) => {
+    const requested = typeof req.body?.subnet === 'string' ? req.body.subnet.trim() : '';
+    const subnet = requested ? requested.replace(/\.0\/24$/, '').replace(/\.$/, '') : detectLocalSubnet();
+
+    if (!isValidSubnetPrefix(subnet)) {
+      res.status(400).json({error: 'Sub-rede inválida. Use o formato 192.168.0'});
+      return;
+    }
+
+    const started = Date.now();
+    const hits = await scanLanForRtspCameras(subnet);
+    const existingUrls = hubState.cameras.map((c) => c.rtspUrl);
+    const found = hits.map((hit) => ({
+      ...hit,
+      alreadyAdded: existingUrls.some((url) => url.includes(hit.ip)),
+    }));
+    const durationMs = Date.now() - started;
+
+    const log = appendLog(
+      'Câmeras',
+      'Scanner LAN',
+      `Varredura em ${subnet}.0/24 concluída: ${found.length} porta(s) RTSP encontrada(s)`,
+      `${durationMs} ms · portas 554, 8554`,
+    );
+    broadcastStateUpdate(log);
+
+    res.json({
+      subnet,
+      scannedAt: nowIso(),
+      durationMs,
+      found,
+    });
+  });
 
   app.post('/api/cameras/:id/snapshot', async (req, res) => {
     const cam = hubState.cameras.find((c) => c.id === req.params.id);

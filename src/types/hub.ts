@@ -80,6 +80,20 @@ export interface CameraDevice {
   lastSnapshotAt: string;
 }
 
+export interface DiscoveredCamera {
+  ip: string;
+  port: number;
+  alreadyAdded: boolean;
+  latencyMs: number;
+}
+
+export interface CameraScanResult {
+  subnet: string;
+  scannedAt: string;
+  durationMs: number;
+  found: DiscoveredCamera[];
+}
+
 export type RoutineTriggerType = 'cron' | 'manual' | 'event';
 
 export interface RoutineAction {

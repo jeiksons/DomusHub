@@ -1,5 +1,5 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
-import type {HubState, RoutineRule} from '../types/hub';
+import type {CameraScanResult, HubState, RoutineRule} from '../types/hub';
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'disconnected';
 
@@ -208,6 +208,19 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const getSuggestedSubnet = useCallback(async (): Promise<string> => {
+    const res = await fetch(buildHttpUrl('/api/cameras/subnet'));
+    if (!res.ok) return '192.168.0';
+    const data = (await res.json()) as {subnet?: string};
+    return data.subnet ?? '192.168.0';
+  }, [buildHttpUrl]);
+
+  const scanCamerasOnLan = useCallback(
+    (subnet?: string): Promise<CameraScanResult> =>
+      sendRest('scan-cameras', '/api/cameras/scan', 'POST', subnet ? {subnet} : {}),
+    [sendRest],
+  );
+
   const createRoutine = useCallback(
     (payload: Omit<RoutineRule, 'id' | 'lastRunAt' | 'runCount'>) =>
       sendRest('new-routine', '/api/routines', 'POST', payload),
@@ -248,6 +261,8 @@ export function useHubConnection(customBaseUrl: string) {
     captureCameraSnapshot,
     addCameraDevice,
     deleteCameraDevice,
+    getSuggestedSubnet,
+    scanCamerasOnLan,
     createRoutine,
     updateRoutine,
     deleteRoutine,
