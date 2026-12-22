@@ -52,6 +52,8 @@ export default function App() {
     sendMediaCommand,
     updateCameraConfig,
     captureCameraSnapshot,
+    getCameraLiveStreamUrl,
+    getCameraLiveFrameUrl,
     addCameraDevice,
     deleteCameraDevice,
     getSuggestedSubnet,
@@ -251,6 +253,8 @@ export default function App() {
                   onCloseAddModal={() => setShowAddCameraModal(false)}
                   onUpdateConfig={updateCameraConfig}
                   onCaptureSnapshot={captureCameraSnapshot}
+                  onGetLiveStreamUrl={getCameraLiveStreamUrl}
+                  onGetLiveFrameUrl={getCameraLiveFrameUrl}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
                   onGetSuggestedSubnet={getSuggestedSubnet}

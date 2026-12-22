@@ -628,6 +628,188 @@ function syncCameraRecorder(cam: CameraDevice): void {
   });
 }
 
+// Motor compartilhado de streaming ao vivo MJPEG via FFmpeg (baixa latência, sem dependências extras)
+const JPEG_SOI = Buffer.from([0xff, 0xd8]);
+const JPEG_EOI = Buffer.from([0xff, 0xd9]);
+const MJPEG_BOUNDARY = 'domushubframe';
+
+interface LiveStreamSession {
+  cameraId: string;
+  rtspUrl: string;
+  proc: ChildProcess;
+  clients: Set<express.Response>;
+  lastFrame: Buffer | null;
+  idleTimer: NodeJS.Timeout | null;
+  frameCount: number;
+  lastFrameAt: number;
+}
+
+const liveStreams = new Map<string, LiveStreamSession>();
+
+function stopLiveStream(camId: string): void {
+  const session = liveStreams.get(camId);
+  if (!session) return;
+  liveStreams.delete(camId);
+  if (session.idleTimer) {
+    clearTimeout(session.idleTimer);
+    session.idleTimer = null;
+  }
+  for (const client of session.clients) {
+    try {
+      if (!client.writableEnded && !client.destroyed) client.end();
+    } catch {
+      // ignore
+    }
+  }
+  session.clients.clear();
+  try {
+    session.proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
+function stopAllLiveStreams(): void {
+  for (const camId of Array.from(liveStreams.keys())) {
+    stopLiveStream(camId);
+  }
+}
+
+function writeMjpegFrame(res: express.Response, frame: Buffer): boolean {
+  if (res.writableEnded || res.destroyed) return false;
+  try {
+    res.write(
+      `--${MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`,
+    );
+    res.write(frame);
+    res.write('\r\n');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
+  const existing = liveStreams.get(cam.id);
+  if (existing && existing.rtspUrl === cam.rtspUrl) {
+    if (existing.idleTimer) {
+      clearTimeout(existing.idleTimer);
+      existing.idleTimer = null;
+    }
+    return existing;
+  }
+  if (existing) {
+    stopLiveStream(cam.id);
+  }
+
+  // 8 fps em largura 960px garante fluidez em tempo real com baixo uso de CPU no i5
+  const fps = 8;
+  const proc = spawn(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-fflags',
+      'nobuffer',
+      '-flags',
+      'low_delay',
+      '-rtsp_transport',
+      'tcp',
+      '-i',
+      cam.rtspUrl,
+      '-an',
+      '-vf',
+      `fps=${fps},scale=960:-2`,
+      '-q:v',
+      '6',
+      '-f',
+      'image2pipe',
+      '-vcodec',
+      'mjpeg',
+      'pipe:1',
+    ],
+    {stdio: ['ignore', 'pipe', 'ignore']},
+  );
+
+  const session: LiveStreamSession = {
+    cameraId: cam.id,
+    rtspUrl: cam.rtspUrl,
+    proc,
+    clients: new Set(),
+    lastFrame: null,
+    idleTimer: null,
+    frameCount: 0,
+    lastFrameAt: 0,
+  };
+  liveStreams.set(cam.id, session);
+
+  let pending: Buffer = Buffer.alloc(0);
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+    while (true) {
+      const start = pending.indexOf(JPEG_SOI);
+      if (start === -1) {
+        pending = Buffer.alloc(0);
+        break;
+      }
+      if (start > 0) {
+        pending = pending.subarray(start);
+      }
+      const end = pending.indexOf(JPEG_EOI, 2);
+      if (end === -1) {
+        if (pending.length > 5 * 1024 * 1024) {
+          pending = Buffer.alloc(0);
+        }
+        break;
+      }
+      const frame = pending.subarray(0, end + 2);
+      pending = pending.subarray(end + 2);
+      session.lastFrame = frame;
+      session.frameCount += 1;
+      session.lastFrameAt = Date.now();
+
+      for (const client of Array.from(session.clients)) {
+        if (!writeMjpegFrame(client, frame)) {
+          session.clients.delete(client);
+        }
+      }
+    }
+  });
+
+  const cleanup = () => {
+    if (liveStreams.get(cam.id) !== session) return;
+    liveStreams.delete(cam.id);
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+    for (const client of session.clients) {
+      try {
+        if (!client.writableEnded && !client.destroyed) client.end();
+      } catch {
+        // ignore
+      }
+    }
+    session.clients.clear();
+  };
+
+  proc.on('exit', cleanup);
+  proc.on('error', cleanup);
+  return session;
+}
+
+function scheduleLiveStreamIdleStop(camId: string): void {
+  const session = liveStreams.get(camId);
+  if (!session || session.clients.size > 0 || session.idleTimer) return;
+  session.idleTimer = setTimeout(() => {
+    const current = liveStreams.get(camId);
+    if (current && current.clients.size === 0) {
+      stopLiveStream(camId);
+    }
+  }, 10000);
+}
+
 function isValidRtspUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -1585,6 +1767,7 @@ async function startServer(): Promise<void> {
     }
     if (typeof body.motionDetection === 'boolean') cam.motionDetection = body.motionDetection;
     if (typeof body.recording === 'boolean') cam.recording = body.recording;
+    const previousRtsp = cam.rtspUrl;
     if (typeof body.rtspUrl === 'string' && body.rtspUrl.trim()) cam.rtspUrl = body.rtspUrl.trim();
     cam.lastSnapshotAt = nowIso();
 
@@ -1594,12 +1777,83 @@ async function startServer(): Promise<void> {
       `Câmera ${cam.name} atualizada (${cam.streamMode.toUpperCase()})`,
       cam.rtspUrl,
     );
+    if (previousRtsp !== cam.rtspUrl) {
+      stopLiveStream(cam.id);
+    }
     syncCameraRecorder(cam);
     broadcastStateUpdate(log);
     res.json(cam);
   });
 
   app.use('/streams', express.static(STREAMS_DIR));
+
+  // Streaming ao vivo MJPEG (compatível com todos os navegadores e codecs H.264/H.265)
+  app.get('/api/cameras/:id/live.mjpeg', (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    if (!isValidRtspUrl(cam.rtspUrl) || cam.rtspUrl.includes('****')) {
+      res.status(422).json({error: 'URL RTSP não configurada para transmissão ao vivo'});
+      return;
+    }
+
+    res.writeHead(200, {
+      'Content-Type': `multipart/x-mixed-replace; boundary=${MJPEG_BOUNDARY}`,
+      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      Pragma: 'no-cache',
+      Expires: '0',
+      Connection: 'close',
+      'X-Accel-Buffering': 'no',
+    });
+    res.flushHeaders();
+
+    const session = getOrStartLiveStream(cam);
+    session.clients.add(res);
+    if (session.lastFrame) {
+      writeMjpegFrame(res, session.lastFrame);
+    }
+
+    const detach = () => {
+      session.clients.delete(res);
+      scheduleLiveStreamIdleStop(cam.id);
+    };
+    req.on('close', detach);
+    res.on('error', detach);
+  });
+
+  // Frame JPEG atualizado sob demanda (para modo Snapshots com atualização contínua sem gravar log)
+  app.get('/api/cameras/:id/live.jpg', async (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const existing = liveStreams.get(cam.id);
+    if (existing?.lastFrame && Date.now() - existing.lastFrameAt < 5000) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.end(existing.lastFrame);
+      return;
+    }
+    if (!isValidRtspUrl(cam.rtspUrl) || cam.rtspUrl.includes('****')) {
+      res.status(422).json({error: 'URL RTSP não configurada'});
+      return;
+    }
+    try {
+      await captureRtspSnapshot(cam.id, cam.rtspUrl);
+      const safeId = cam.id.replace(/[^a-zA-Z0-9_-]/g, '');
+      const filePath = path.join(STREAMS_DIR, `${safeId}_snapshot.jpg`);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'no-store');
+      res.sendFile(filePath);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Falha ao capturar frame RTSP',
+      });
+    }
+  });
 
   app.get('/api/cameras/subnet', (_req, res) => {
     res.json({subnet: detectLocalSubnet()});
@@ -2145,6 +2399,7 @@ async function startServer(): Promise<void> {
       return;
     }
     const [removed] = hubState.cameras.splice(idx, 1);
+    stopLiveStream(removed.id);
     stopCameraRecorder(removed.id);
     const log = appendLog('Câmeras', removed.streamMode.toUpperCase(), `Câmera "${removed.name}" removida`, removed.id);
     broadcastStateUpdate(log);
@@ -2283,10 +2538,12 @@ async function startServer(): Promise<void> {
   }, 5 * 60 * 1000);
 
   process.on('SIGINT', () => {
+    stopAllLiveStreams();
     stopAllRecorders();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
+    stopAllLiveStreams();
     stopAllRecorders();
     process.exit(0);
   });

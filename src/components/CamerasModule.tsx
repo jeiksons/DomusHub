@@ -24,6 +24,8 @@ interface CamerasModuleProps {
   onCloseAddModal: () => void;
   onUpdateConfig: (id: string, payload: Record<string, unknown>) => void;
   onCaptureSnapshot: (id: string) => void;
+  onGetLiveStreamUrl: (id: string, cacheBust?: number) => string;
+  onGetLiveFrameUrl: (id: string, timestamp: number) => string;
   onAddCamera: (payload: {
     name: string;
     room: string;
@@ -55,6 +57,10 @@ const STREAM_LABELS: Record<StreamMode, string> = {
   webrtc: 'WebRTC',
 };
 
+function isRealRtspUrl(url: string): boolean {
+  return /^rtsps?:\/\//i.test(url) && !url.includes('****');
+}
+
 export function CamerasModule({
   cameras,
   busyIds,
@@ -63,6 +69,8 @@ export function CamerasModule({
   onCloseAddModal,
   onUpdateConfig,
   onCaptureSnapshot,
+  onGetLiveStreamUrl,
+  onGetLiveFrameUrl,
   onAddCamera,
   onDeleteCamera,
   onGetSuggestedSubnet,
@@ -72,7 +80,11 @@ export function CamerasModule({
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR'),
   );
+  const [snapshotTick, setSnapshotTick] = useState<number>(() => Date.now());
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
+  const [liveRetryKeys, setLiveRetryKeys] = useState<Record<string, number>>({});
+  const [liveLoaded, setLiveLoaded] = useState<Record<string, boolean>>({});
+  const [liveFailed, setLiveFailed] = useState<Record<string, boolean>>({});
   const [fullscreenCamId, setFullscreenCamId] = useState<string | null>(null);
   const [editingRtspId, setEditingRtspId] = useState<string | null>(null);
   const [rtspDraft, setRtspDraft] = useState<string>('');
@@ -100,6 +112,67 @@ export function CamerasModule({
     }, 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  // Auto-refresh para câmeras em modo Snapshots (a cada 3 segundos)
+  useEffect(() => {
+    const hasRealSnapshotCam = cameras.some(
+      (c) => c.streamMode === 'snapshot' && isRealRtspUrl(c.rtspUrl),
+    );
+    if (!hasRealSnapshotCam) return;
+    const timer = window.setInterval(() => {
+      setSnapshotTick(Date.now());
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [cameras]);
+
+  // Tenta reconectar automaticamente fluxos ao vivo que caíram (4s)
+  useEffect(() => {
+    const failedIds = Object.entries(liveFailed)
+      .filter(([, failed]) => failed)
+      .map(([id]) => id);
+    if (failedIds.length === 0) return;
+
+    const timer = window.setTimeout(() => {
+      setLiveFailed((prev) => {
+        const next = {...prev};
+        for (const id of failedIds) delete next[id];
+        return next;
+      });
+      setLiveRetryKeys((prev) => {
+        const next = {...prev};
+        for (const id of failedIds) next[id] = (next[id] ?? 0) + 1;
+        return next;
+      });
+    }, 4000);
+
+    return () => window.clearTimeout(timer);
+  }, [liveFailed]);
+
+  const getFeedSrc = (cam: CameraDevice): {src: string; isLiveStream: boolean; isAutoSnapshot: boolean} => {
+    const real = isRealRtspUrl(cam.rtspUrl);
+    if (real && cam.streamMode !== 'snapshot') {
+      if (liveFailed[cam.id]) {
+        return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
+      }
+      const key = liveRetryKeys[cam.id] ?? 1;
+      return {src: onGetLiveStreamUrl(cam.id, key), isLiveStream: true, isAutoSnapshot: false};
+    }
+    if (real && cam.streamMode === 'snapshot') {
+      return {src: onGetLiveFrameUrl(cam.id, snapshotTick), isLiveStream: false, isAutoSnapshot: true};
+    }
+    return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
+  };
+
+  const handleManualRefresh = (cam: CameraDevice) => {
+    setLiveFailed((prev) => {
+      const next = {...prev};
+      delete next[cam.id];
+      return next;
+    });
+    setLiveRetryKeys((prev) => ({...prev, [cam.id]: (prev[cam.id] ?? 0) + 1}));
+    setSnapshotTick(Date.now());
+    onCaptureSnapshot(cam.id);
+  };
 
   const fullscreenCam = cameras.find((c) => c.id === fullscreenCamId) ?? null;
 
@@ -216,8 +289,10 @@ export function CamerasModule({
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
           {cameras.map((cam) => {
             const isBusy = Boolean(busyIds[cam.id]);
-            const isBroken = Boolean(brokenImages[cam.imageUrl]);
+            const feed = getFeedSrc(cam);
+            const isBroken = Boolean(brokenImages[feed.src]);
             const isEditingRtsp = editingRtspId === cam.id;
+            const streamActive = feed.isLiveStream && Boolean(liveLoaded[cam.id]);
 
             return (
               <article
@@ -227,10 +302,29 @@ export function CamerasModule({
                 <div className="relative aspect-video w-full bg-slate-950 overflow-hidden">
                   {!isBroken ? (
                     <img
-                      src={cam.imageUrl}
+                      key={feed.isLiveStream ? `${cam.id}-${liveRetryKeys[cam.id] ?? 1}` : cam.id}
+                      src={feed.src}
                       alt={`Transmissão da câmera ${cam.name}`}
                       referrerPolicy="no-referrer"
-                      onError={() => setBrokenImages((prev) => ({...prev, [cam.imageUrl]: true}))}
+                      onLoad={() => {
+                        setBrokenImages((prev) => {
+                          if (!prev[feed.src]) return prev;
+                          const next = {...prev};
+                          delete next[feed.src];
+                          return next;
+                        });
+                        if (feed.isLiveStream) {
+                          setLiveLoaded((prev) => ({...prev, [cam.id]: true}));
+                        }
+                      }}
+                      onError={() => {
+                        if (feed.isLiveStream) {
+                          setLiveLoaded((prev) => ({...prev, [cam.id]: false}));
+                          setLiveFailed((prev) => ({...prev, [cam.id]: true}));
+                        } else {
+                          setBrokenImages((prev) => ({...prev, [feed.src]: true}));
+                        }
+                      }}
                       className="h-full w-full object-cover"
                     />
                   ) : (
@@ -244,7 +338,14 @@ export function CamerasModule({
 
                   <div className="absolute left-3 top-3 right-3 flex items-center justify-between gap-2 text-xs text-white">
                     <span className="font-mono font-medium drop-shadow">
-                      {cam.name} · {STREAM_LABELS[cam.streamMode]}
+                      {cam.name} ·{' '}
+                      {feed.isLiveStream
+                        ? streamActive
+                          ? 'AO VIVO'
+                          : 'Conectando...'
+                        : feed.isAutoSnapshot
+                          ? 'Auto 3s'
+                          : STREAM_LABELS[cam.streamMode]}
                     </span>
                     <span className="font-mono tabular-nums drop-shadow">{clockText}</span>
                   </div>
@@ -309,6 +410,15 @@ export function CamerasModule({
                             type="button"
                             onClick={() => {
                               onUpdateConfig(cam.id, {rtspUrl: rtspDraft});
+                              setLiveFailed((prev) => {
+                                const next = {...prev};
+                                delete next[cam.id];
+                                return next;
+                              });
+                              setLiveRetryKeys((prev) => ({
+                                ...prev,
+                                [cam.id]: (prev[cam.id] ?? 0) + 1,
+                              }));
                               setEditingRtspId(null);
                             }}
                             className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white whitespace-nowrap dark:bg-slate-100 dark:text-slate-900"
@@ -382,8 +492,8 @@ export function CamerasModule({
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => onCaptureSnapshot(cam.id)}
-                        aria-label={`Atualizar snapshot de ${cam.name}`}
+                        onClick={() => handleManualRefresh(cam)}
+                        aria-label={`Atualizar transmissão de ${cam.name}`}
                         className="rounded-lg border border-slate-200 p-2 text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
@@ -739,7 +849,7 @@ export function CamerasModule({
             </div>
             <div className="relative aspect-video w-full bg-black">
               <img
-                src={fullscreenCam.imageUrl}
+                src={getFeedSrc(fullscreenCam).src}
                 alt={fullscreenCam.name}
                 referrerPolicy="no-referrer"
                 className="h-full w-full object-cover"

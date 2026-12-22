@@ -198,6 +198,18 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const getCameraLiveStreamUrl = useCallback(
+    (id: string, cacheBust?: number) =>
+      buildHttpUrl(`/api/cameras/${id}/live.mjpeg${cacheBust ? `?r=${cacheBust}` : ''}`),
+    [buildHttpUrl],
+  );
+
+  const getCameraLiveFrameUrl = useCallback(
+    (id: string, timestamp: number) =>
+      buildHttpUrl(`/api/cameras/${id}/live.jpg?t=${timestamp}`),
+    [buildHttpUrl],
+  );
+
   const addCameraDevice = useCallback(
     (payload: {
       name: string;
@@ -427,6 +439,8 @@ export function useHubConnection(customBaseUrl: string) {
     sendMediaCommand,
     updateCameraConfig,
     captureCameraSnapshot,
+    getCameraLiveStreamUrl,
+    getCameraLiveFrameUrl,
     addCameraDevice,
     deleteCameraDevice,
     getSuggestedSubnet,
