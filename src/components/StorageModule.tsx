@@ -8,7 +8,9 @@ import {
   RefreshCw,
   Repeat,
   Save,
+  ShieldCheck,
   Trash2,
+  X,
 } from 'lucide-react';
 import {useCallback, useEffect, useState} from 'react';
 import type {
@@ -27,6 +29,23 @@ interface StorageModuleProps {
     mountpoint: string;
     subDir?: string;
     autoAdjustQuota?: boolean;
+  }) => Promise<StorageStatusResponse>;
+  onMountDisk: (payload: {
+    devicePath: string;
+    autoAdjustQuota?: boolean;
+    activate?: boolean;
+  }) => Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}>;
+  onFormatAndMountDisk: (payload: {
+    devicePath: string;
+    confirmDevice: string;
+    label?: string;
+    autoAdjustQuota?: boolean;
+    activate?: boolean;
+  }) => Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}>;
+  onGrantDiskAccess: (payload: {
+    mountpoint: string;
+    autoAdjustQuota?: boolean;
+    activate?: boolean;
   }) => Promise<StorageStatusResponse>;
   onUpdateConfig: (payload: Partial<StorageConfig>) => Promise<StorageStatusResponse>;
   onUpdateCameraStorage: (
@@ -71,6 +90,9 @@ export function StorageModule({
   onFetchStatus,
   onFetchDisks,
   onUseDisk,
+  onMountDisk,
+  onFormatAndMountDisk,
+  onGrantDiskAccess,
   onUpdateConfig,
   onUpdateCameraStorage,
   onRunCleanup,
@@ -79,9 +101,16 @@ export function StorageModule({
 }: StorageModuleProps) {
   const [status, setStatus] = useState<StorageStatusResponse | null>(null);
   const [disks, setDisks] = useState<DetectedStorageDisk[]>([]);
+  const [helperReady, setHelperReady] = useState(false);
+  const [setupCommand, setSetupCommand] = useState(
+    'cd ~/domushub-app && sudo bash scripts/setup-disk-helper.sh',
+  );
   const [scanningDisks, setScanningDisks] = useState(false);
   const [autoAdjustQuota, setAutoAdjustQuota] = useState(true);
   const [copiedDiskId, setCopiedDiskId] = useState<string | null>(null);
+  const [formatTarget, setFormatTarget] = useState<DetectedStorageDisk | null>(null);
+  const [formatConfirmText, setFormatConfirmText] = useState('');
+  const [formatLabel, setFormatLabel] = useState('domushub');
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -132,6 +161,8 @@ export function StorageModule({
     try {
       const res = await onFetchDisks();
       setDisks(res.disks);
+      setHelperReady(Boolean(res.helperReady));
+      if (res.setupCommand) setSetupCommand(res.setupCommand);
     } catch {
       // ignore optional scan error if lsblk unavailable
     } finally {
@@ -164,6 +195,76 @@ export function StorageModule({
       );
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Falha ao ativar o disco selecionado');
+    }
+  };
+
+  const handleMountDisk = async (diskItem: DetectedStorageDisk) => {
+    setLoadError(null);
+    try {
+      const res = await onMountDisk({
+        devicePath: diskItem.devicePath,
+        autoAdjustQuota,
+        activate: true,
+      });
+      syncDraftsFromStatus(res);
+      await scanDisks();
+      showToast(
+        `Disco "${diskItem.model}" montado${res.persistent ? ' permanentemente' : ''} e já gravando em ${res.config.recordingsDir}.`,
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Falha ao montar o disco');
+    }
+  };
+
+  const handleOpenFormatModal = (diskItem: DetectedStorageDisk) => {
+    setFormatTarget(diskItem);
+    setFormatConfirmText('');
+    setFormatLabel('domushub');
+    setLoadError(null);
+  };
+
+  const handleConfirmFormat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!formatTarget) return;
+    if (formatConfirmText.trim() !== formatTarget.devicePath) return;
+    const target = formatTarget;
+    setLoadError(null);
+    try {
+      const res = await onFormatAndMountDisk({
+        devicePath: target.devicePath,
+        confirmDevice: formatConfirmText.trim(),
+        label: formatLabel.trim() || 'domushub',
+        autoAdjustQuota,
+        activate: true,
+      });
+      setFormatTarget(null);
+      setFormatConfirmText('');
+      syncDraftsFromStatus(res);
+      await scanDisks();
+      showToast(
+        `Disco "${target.model}" formatado (ext4), montado${res.persistent ? ' permanentemente' : ''} e ativo em ${res.config.recordingsDir}.`,
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Falha ao formatar e montar o disco');
+    }
+  };
+
+  const handleGrantAccess = async (diskItem: DetectedStorageDisk) => {
+    if (!diskItem.mountpoint) return;
+    setLoadError(null);
+    try {
+      const res = await onGrantDiskAccess({
+        mountpoint: diskItem.mountpoint,
+        autoAdjustQuota,
+        activate: true,
+      });
+      syncDraftsFromStatus(res);
+      await scanDisks();
+      showToast(
+        `Permissão liberada em "${diskItem.model}". Gravando em ${res.config.recordingsDir}.`,
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Falha ao liberar permissão no disco');
     }
   };
 
@@ -472,6 +573,40 @@ export function StorageModule({
           </div>
         </div>
 
+        {helperReady ? (
+          <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+            <ShieldCheck className="h-4 w-4 shrink-0" />
+            <span>
+              Adição direta pelo navegador ativada — discos novos podem ser montados, formatados e
+              salvos para religar sozinhos após reinício sem abrir SSH.
+            </span>
+          </div>
+        ) : (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 space-y-2 dark:border-amber-900/60 dark:bg-amber-950/40">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-amber-900 dark:text-amber-200">
+                Para montar e formatar HDs novos direto por esta tela (sem SSH toda vez), execute
+                esta liberação <strong>uma única vez</strong> no servidor:
+              </span>
+              <button
+                type="button"
+                onClick={() => handleCopyCommand('helper-setup', setupCommand)}
+                className="inline-flex items-center gap-1 rounded bg-amber-900/10 px-2 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-900/20 whitespace-nowrap dark:bg-amber-200/10 dark:text-amber-200"
+              >
+                {copiedDiskId === 'helper-setup' ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedDiskId === 'helper-setup' ? 'Copiado' : 'Copiar comando'}
+              </button>
+            </div>
+            <code className="block overflow-x-auto rounded bg-amber-900/5 px-2.5 py-1.5 font-mono text-[11px] text-amber-950 dark:bg-black/30 dark:text-amber-100">
+              {setupCommand}
+            </code>
+          </div>
+        )}
+
         {disks.length === 0 ? (
           <p className="rounded-lg border border-dashed border-slate-200 py-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
             Nenhum disco adicional listado ainda. Clique em <strong>Detectar Novo Disco</strong>.
@@ -550,12 +685,12 @@ export function StorageModule({
                       </p>
                     )}
 
-                    {d.mountHint && (
+                    {d.mountHint && !helperReady && (
                       <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 space-y-1.5 dark:border-amber-900/60 dark:bg-amber-950/40">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
                             {!d.mounted
-                              ? 'Para montar no servidor (SSH) e depois detectar novamente:'
+                              ? 'Alternativa manual via SSH (ou ative a liberação única acima):'
                               : 'Para liberar permissão de gravação (SSH):'}
                           </span>
                           <button
@@ -578,7 +713,7 @@ export function StorageModule({
                     )}
                   </div>
 
-                  {canActivate && (
+                  {canActivate && d.writable && (
                     <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
                       <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
                         Pasta: {d.suggestedDir}
@@ -591,6 +726,70 @@ export function StorageModule({
                       >
                         {isActivating ? 'Ativando...' : 'Usar este disco'}
                       </button>
+                    </div>
+                  )}
+
+                  {d.mounted && !d.readonly && !d.writable && !d.isCurrent && (
+                    <div className="flex items-center justify-between gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
+                      <span className="truncate font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                        Pasta: {d.suggestedDir}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={!helperReady || Boolean(busyIds['storage-disk-grant'])}
+                        onClick={() => void handleGrantAccess(d)}
+                        title={
+                          helperReady
+                            ? 'Liberar escrita e ativar este disco'
+                            : 'Execute a liberação única acima para usar este botão'
+                        }
+                        className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-700 disabled:opacity-50 whitespace-nowrap shrink-0"
+                      >
+                        {busyIds['storage-disk-grant'] ? 'Liberando...' : 'Liberar e Usar'}
+                      </button>
+                    </div>
+                  )}
+
+                  {!d.mounted && !d.readonly && (
+                    <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-200/70 pt-2.5 dark:border-slate-800">
+                      {d.hasFilesystem && (
+                        <button
+                          type="button"
+                          disabled={!helperReady || Boolean(busyIds['storage-disk-mount'])}
+                          onClick={() => void handleMountDisk(d)}
+                          title={
+                            helperReady
+                              ? 'Montar preservando arquivos e iniciar gravações'
+                              : 'Execute a liberação única acima para usar este botão'
+                          }
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {busyIds['storage-disk-mount'] ? 'Montando...' : 'Montar e Usar'}
+                        </button>
+                      )}
+                      {d.canFormat && (
+                        <button
+                          type="button"
+                          disabled={!helperReady || Boolean(busyIds['storage-disk-format'])}
+                          onClick={() => handleOpenFormatModal(d)}
+                          title={
+                            helperReady
+                              ? 'Formatar em ext4, montar permanentemente e ativar'
+                              : 'Execute a liberação única acima para usar este botão'
+                          }
+                          className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap disabled:opacity-50 ${
+                            d.hasFilesystem
+                              ? 'border border-red-200 text-red-700 hover:bg-red-50 dark:border-red-900/70 dark:text-red-300 dark:hover:bg-red-950/40'
+                              : 'bg-slate-900 text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900'
+                          }`}
+                        >
+                          {busyIds['storage-disk-format']
+                            ? 'Formatando...'
+                            : d.hasFilesystem
+                              ? 'Formatar (ext4)'
+                              : 'Formatar e Usar'}
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -906,6 +1105,100 @@ export function StorageModule({
           </table>
         </div>
       </section>
+
+      {formatTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="format-disk-title"
+        >
+          <form
+            onSubmit={handleConfirmFormat}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6 space-y-4 shadow-xl dark:border-slate-800 dark:bg-slate-900"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3
+                  id="format-disk-title"
+                  className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
+                >
+                  Formatar e Usar Novo Disco
+                </h3>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
+                  {formatTarget.model} · <span className="font-mono">{formatTarget.devicePath}</span>{' '}
+                  · {formatBytes(formatTarget.totalBytes)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFormatTarget(null)}
+                aria-label="Fechar confirmação"
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+              <strong>Atenção:</strong> todos os dados existentes em{' '}
+              <span className="font-mono font-semibold">{formatTarget.devicePath}</span> serão
+              apagados permanentemente. O disco será formatado em <strong>ext4</strong> e salvo
+              para montar automaticamente ao reiniciar o servidor.
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Nome/rótulo do disco (opcional)
+                </label>
+                <input
+                  type="text"
+                  maxLength={16}
+                  value={formatLabel}
+                  onChange={(e) => setFormatLabel(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))}
+                  placeholder="domushub"
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Para confirmar, digite <span className="font-mono">{formatTarget.devicePath}</span>
+                </label>
+                <input
+                  type="text"
+                  autoFocus
+                  value={formatConfirmText}
+                  onChange={(e) => setFormatConfirmText(e.target.value)}
+                  placeholder={formatTarget.devicePath}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setFormatTarget(null)}
+                className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  formatConfirmText.trim() !== formatTarget.devicePath ||
+                  Boolean(busyIds['storage-disk-format'])
+                }
+                className="rounded-lg bg-red-600 px-4 py-2 text-xs font-medium text-white hover:bg-red-700 disabled:opacity-50"
+              >
+                {busyIds['storage-disk-format'] ? 'Formatando...' : 'Confirmar e Formatar (ext4)'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

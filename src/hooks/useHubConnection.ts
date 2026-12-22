@@ -402,6 +402,91 @@ export function useHubConnection(customBaseUrl: string) {
     [buildHttpUrl],
   );
 
+  const mountStorageDisk = useCallback(
+    async (payload: {
+      devicePath: string;
+      autoAdjustQuota?: boolean;
+      activate?: boolean;
+    }): Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}> => {
+      setBusy('storage-disk-mount', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/storage/disks/mount'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {
+          error?: string;
+          mountpoint?: string;
+          persistent?: boolean;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      } finally {
+        setBusy('storage-disk-mount', false);
+      }
+    },
+    [buildHttpUrl],
+  );
+
+  const formatAndMountStorageDisk = useCallback(
+    async (payload: {
+      devicePath: string;
+      confirmDevice: string;
+      label?: string;
+      autoAdjustQuota?: boolean;
+      activate?: boolean;
+    }): Promise<StorageStatusResponse & {mountpoint?: string; persistent?: boolean}> => {
+      setBusy('storage-disk-format', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/storage/disks/format-mount'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {
+          error?: string;
+          mountpoint?: string;
+          persistent?: boolean;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      } finally {
+        setBusy('storage-disk-format', false);
+      }
+    },
+    [buildHttpUrl],
+  );
+
+  const grantStorageDiskAccess = useCallback(
+    async (payload: {
+      mountpoint: string;
+      autoAdjustQuota?: boolean;
+      activate?: boolean;
+    }): Promise<StorageStatusResponse> => {
+      setBusy('storage-disk-grant', true);
+      try {
+        const res = await fetch(buildHttpUrl('/api/storage/disks/grant-access'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(payload),
+        });
+        const data = (await res.json().catch(() => ({}))) as StorageStatusResponse & {error?: string};
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        return data;
+      } finally {
+        setBusy('storage-disk-grant', false);
+      }
+    },
+    [buildHttpUrl],
+  );
+
   const updateStorageConfig = useCallback(
     (payload: Partial<StorageConfig>): Promise<StorageStatusResponse> =>
       sendRest('storage-config', '/api/storage/config', 'PATCH', payload),
@@ -612,6 +697,9 @@ export function useHubConnection(customBaseUrl: string) {
     fetchStorageStatus,
     fetchAvailableDisks,
     activateStorageDisk,
+    mountStorageDisk,
+    formatAndMountStorageDisk,
+    grantStorageDiskAccess,
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,

@@ -206,6 +206,102 @@ function buildMountHint(node: LsblkNode, devPath: string, hasFs: boolean): strin
   return `sudo mkdir -p ${targetMount} && sudo mount ${devPath} ${targetMount} && sudo chown -R $USER:$USER ${targetMount}`;
 }
 
+const DISK_HELPER_PATH = '/usr/local/sbin/domushub-disk-helper';
+const DISK_HELPER_SETUP_CMD = 'cd ~/domushub-app && sudo bash scripts/setup-disk-helper.sh';
+const ALLOWED_DEV_PATH_RE = /^\/dev\/(sd[a-z][0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?|hd[a-z][0-9]*|vd[a-z][0-9]*|mmcblk[0-9]+p[0-9]+)$/;
+
+function getServiceUsername(): string {
+  try {
+    const info = os.userInfo();
+    if (info.username && /^[a-z_][a-z0-9_-]{0,31}$/.test(info.username)) {
+      return info.username;
+    }
+  } catch {
+    // ignore
+  }
+  const envUser = process.env.USER || '';
+  return /^[a-z_][a-z0-9_-]{0,31}$/.test(envUser) ? envUser : '';
+}
+
+function isDiskHelperReady(): Promise<boolean> {
+  if (!fs.existsSync(DISK_HELPER_PATH)) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    execFile('sudo', ['-n', '-l', DISK_HELPER_PATH], {timeout: 3000}, (err, stdout) => {
+      if (err) {
+        resolve(false);
+        return;
+      }
+      resolve(String(stdout || '').includes(DISK_HELPER_PATH));
+    });
+  });
+}
+
+interface DiskHelperResult {
+  ok: boolean;
+  error?: string;
+  devicePath?: string;
+  mountpoint?: string;
+  recordingsDir?: string;
+  fstype?: string;
+  label?: string;
+  persistent?: boolean;
+}
+
+function runDiskHelper(args: string[], timeoutMs = 15000): Promise<DiskHelperResult> {
+  return new Promise((resolve) => {
+    execFile('sudo', ['-n', DISK_HELPER_PATH, ...args], {timeout: timeoutMs}, (err, stdout, stderr) => {
+      const rawOut = String(stdout || '').trim();
+      const lines = rawOut ? rawOut.split(/\r?\n/) : [];
+      const lastLine = lines.length > 0 ? lines[lines.length - 1] : '';
+      try {
+        const parsed = JSON.parse(lastLine) as DiskHelperResult;
+        if (parsed && typeof parsed.ok === 'boolean') {
+          resolve(parsed);
+          return;
+        }
+      } catch {
+        // fallback error parsing below
+      }
+      const fallbackErr =
+        String(stderr || '').trim() ||
+        (err ? err.message : '') ||
+        'Falha ao executar o helper de discos no servidor.';
+      resolve({ok: false, error: fallbackErr});
+    });
+  });
+}
+
+function activateRecordingDirectory(
+  nextDir: string,
+  totalBytes: number,
+  autoAdjustQuota: boolean,
+  logTitle: string,
+): {config: StorageConfig; disk: StorageDiskStatus; log: HubLogEntry} {
+  const cfg = hubState.storageConfig;
+  const prevDir = cfg.recordingsDir;
+  cfg.recordingsDir = nextDir;
+
+  if (autoAdjustQuota && totalBytes > 0) {
+    const availableGb = Math.floor((totalBytes * 0.85) / BYTES_PER_GB);
+    if (availableGb >= 1) {
+      cfg.totalQuotaGb = availableGb;
+    }
+  }
+
+  if (prevDir !== nextDir) {
+    stopAllRecorders();
+    for (const cam of hubState.cameras) {
+      syncCameraRecorder(cam);
+    }
+  }
+
+  const log = appendLog('Armazenamento', 'Disco', logTitle, `${nextDir} · cota=${cfg.totalQuotaGb} GB`);
+  broadcastStateUpdate(log);
+  return {config: cfg, disk: getStorageDiskStatus(), log};
+}
+
 function buildFallbackCurrentDisk(currentDir: string): DetectedStorageDisk {
   let totalBytes = 0;
   let freeBytes = 0;
@@ -237,6 +333,9 @@ function buildFallbackCurrentDisk(currentDir: string): DetectedStorageDisk {
     writable: isWritableDir(checkPath),
     isSystemRoot: true,
     isCurrent: true,
+    hasFilesystem: true,
+    canFormat: false,
+    needsPermission: false,
     mountHint: null,
   };
 }
@@ -330,6 +429,10 @@ function detectServerStorageDisks(): Promise<DetectedStorageDisk[]> {
               mountHint = buildMountHint(node, devPath, Boolean(fstype));
             }
 
+            const hasFilesystem = Boolean(fstype);
+            const canFormat = !mounted && !Boolean(node.ro) && ALLOWED_DEV_PATH_RE.test(devPath);
+            const needsPermission = mounted && !Boolean(node.ro) && !writable && !isSystemRoot;
+
             results.push({
               id: devPath.replace(/[^a-zA-Z0-9_-]/g, '_'),
               name: String(node.name || devPath),
@@ -350,6 +453,9 @@ function detectServerStorageDisks(): Promise<DetectedStorageDisk[]> {
               writable,
               isSystemRoot,
               isCurrent,
+              hasFilesystem,
+              canFormat,
+              needsPermission,
               mountHint,
             });
           };
@@ -3221,10 +3327,12 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/storage/disks', async (_req, res) => {
-    const disks = await detectServerStorageDisks();
+    const [disks, helperReady] = await Promise.all([detectServerStorageDisks(), isDiskHelperReady()]);
     res.json({
       scannedAt: nowIso(),
       currentDir: path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR),
+      helperReady,
+      setupCommand: DISK_HELPER_SETUP_CMD,
       disks,
     });
   });
@@ -3277,32 +3385,224 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const cfg = hubState.storageConfig;
-    const prevDir = cfg.recordingsDir;
-    cfg.recordingsDir = nextDir;
+    const {config, disk} = activateRecordingDirectory(
+      nextDir,
+      target.totalBytes,
+      autoAdjustQuota,
+      `Disco alterado para ${target.model} (${target.devicePath})`,
+    );
+    res.json({config, disk});
+  });
 
-    if (autoAdjustQuota && target.totalBytes > 0) {
-      const availableGb = Math.floor((target.totalBytes * 0.85) / BYTES_PER_GB);
-      if (availableGb >= 1) {
-        cfg.totalQuotaGb = availableGb;
-      }
+  app.post('/api/storage/disks/mount', async (req, res) => {
+    const devicePath = typeof req.body?.devicePath === 'string' ? req.body.devicePath.trim() : '';
+    const autoAdjustQuota = Boolean(req.body?.autoAdjustQuota);
+    const activate = req.body?.activate !== false;
+
+    if (!ALLOWED_DEV_PATH_RE.test(devicePath)) {
+      res.status(400).json({error: 'Dispositivo inválido.'});
+      return;
     }
 
-    if (prevDir !== nextDir) {
-      stopAllRecorders();
-      for (const cam of hubState.cameras) {
-        syncCameraRecorder(cam);
-      }
+    const helperReady = await isDiskHelperReady();
+    if (!helperReady) {
+      res.status(412).json({
+        error: `Liberação única ainda não foi executada no servidor. Rode: ${DISK_HELPER_SETUP_CMD}`,
+      });
+      return;
+    }
+
+    const serviceUser = getServiceUsername();
+    if (!serviceUser || serviceUser === 'root') {
+      res.status(400).json({error: 'Usuário do serviço inválido para atribuição de permissões.'});
+      return;
+    }
+
+    const disks = await detectServerStorageDisks();
+    const target = disks.find((d) => d.devicePath === devicePath);
+    if (!target) {
+      res.status(404).json({error: 'Disco não encontrado. Clique em Detectar Novo Disco novamente.'});
+      return;
+    }
+    if (target.mounted) {
+      res.status(400).json({error: 'Este disco já está montado.'});
+      return;
+    }
+    if (target.readonly) {
+      res.status(400).json({error: 'Este disco está marcado como somente leitura.'});
+      return;
+    }
+    if (!target.hasFilesystem) {
+      res.status(400).json({error: 'Este disco ainda não possui sistema de arquivos. Use Formatar e Usar.'});
+      return;
+    }
+
+    const result = await runDiskHelper(['mount', devicePath, serviceUser], 30000);
+    if (!result.ok || !result.recordingsDir) {
+      res.status(500).json({error: result.error || 'Falha ao montar o disco.'});
+      return;
+    }
+
+    if (activate) {
+      const {config, disk} = activateRecordingDirectory(
+        result.recordingsDir,
+        target.totalBytes,
+        autoAdjustQuota,
+        `Disco montado e ativado: ${target.model} (${devicePath})`,
+      );
+      res.json({config, disk, mountpoint: result.mountpoint, persistent: Boolean(result.persistent)});
+      return;
     }
 
     const log = appendLog(
       'Armazenamento',
       'Disco',
-      `Disco alterado para ${target.model} (${target.devicePath})`,
-      `${nextDir} · cota=${cfg.totalQuotaGb} GB`,
+      `Disco montado: ${target.model} (${devicePath})`,
+      `${result.mountpoint || ''} · persistente=${Boolean(result.persistent)}`,
     );
     broadcastStateUpdate(log);
-    res.json({config: cfg, disk: getStorageDiskStatus()});
+    res.json({
+      config: hubState.storageConfig,
+      disk: getStorageDiskStatus(),
+      mountpoint: result.mountpoint,
+      persistent: Boolean(result.persistent),
+    });
+  });
+
+  app.post('/api/storage/disks/format-mount', async (req, res) => {
+    const devicePath = typeof req.body?.devicePath === 'string' ? req.body.devicePath.trim() : '';
+    const confirmDevice = typeof req.body?.confirmDevice === 'string' ? req.body.confirmDevice.trim() : '';
+    const rawLabel = typeof req.body?.label === 'string' ? req.body.label.trim() : 'domushub';
+    const label = rawLabel.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'domushub';
+    const autoAdjustQuota = Boolean(req.body?.autoAdjustQuota);
+    const activate = req.body?.activate !== false;
+
+    if (!ALLOWED_DEV_PATH_RE.test(devicePath)) {
+      res.status(400).json({error: 'Dispositivo inválido.'});
+      return;
+    }
+    if (confirmDevice !== devicePath) {
+      res.status(400).json({error: 'Confirmação do dispositivo não confere.'});
+      return;
+    }
+
+    const helperReady = await isDiskHelperReady();
+    if (!helperReady) {
+      res.status(412).json({
+        error: `Liberação única ainda não foi executada no servidor. Rode: ${DISK_HELPER_SETUP_CMD}`,
+      });
+      return;
+    }
+
+    const serviceUser = getServiceUsername();
+    if (!serviceUser || serviceUser === 'root') {
+      res.status(400).json({error: 'Usuário do serviço inválido para atribuição de permissões.'});
+      return;
+    }
+
+    const disks = await detectServerStorageDisks();
+    const target = disks.find((d) => d.devicePath === devicePath);
+    if (!target) {
+      res.status(404).json({error: 'Disco não encontrado. Clique em Detectar Novo Disco novamente.'});
+      return;
+    }
+    if (target.mounted || target.isSystemRoot) {
+      res.status(400).json({error: 'Apenas discos desmontados e secundários podem ser formatados.'});
+      return;
+    }
+    if (target.readonly) {
+      res.status(400).json({error: 'Este disco está marcado como somente leitura.'});
+      return;
+    }
+
+    const result = await runDiskHelper(
+      ['format-mount', devicePath, serviceUser, label, '--confirm-format'],
+      180000,
+    );
+    if (!result.ok || !result.recordingsDir) {
+      res.status(500).json({error: result.error || 'Falha ao formatar e montar o disco.'});
+      return;
+    }
+
+    if (activate) {
+      const {config, disk} = activateRecordingDirectory(
+        result.recordingsDir,
+        target.totalBytes,
+        autoAdjustQuota,
+        `Disco formatado (ext4) e ativado: ${target.model} (${devicePath})`,
+      );
+      res.json({config, disk, mountpoint: result.mountpoint, persistent: Boolean(result.persistent)});
+      return;
+    }
+
+    const log = appendLog(
+      'Armazenamento',
+      'Disco',
+      `Disco formatado (ext4) e montado: ${target.model} (${devicePath})`,
+      `${result.mountpoint || ''} · label=${label}`,
+    );
+    broadcastStateUpdate(log);
+    res.json({
+      config: hubState.storageConfig,
+      disk: getStorageDiskStatus(),
+      mountpoint: result.mountpoint,
+      persistent: Boolean(result.persistent),
+    });
+  });
+
+  app.post('/api/storage/disks/grant-access', async (req, res) => {
+    const requestedMount = typeof req.body?.mountpoint === 'string' ? req.body.mountpoint.trim() : '';
+    const autoAdjustQuota = Boolean(req.body?.autoAdjustQuota);
+    const activate = req.body?.activate !== false;
+
+    if (!requestedMount) {
+      res.status(400).json({error: 'Informe o ponto de montagem do disco.'});
+      return;
+    }
+
+    const helperReady = await isDiskHelperReady();
+    if (!helperReady) {
+      res.status(412).json({
+        error: `Liberação única ainda não foi executada no servidor. Rode: ${DISK_HELPER_SETUP_CMD}`,
+      });
+      return;
+    }
+
+    const serviceUser = getServiceUsername();
+    if (!serviceUser || serviceUser === 'root') {
+      res.status(400).json({error: 'Usuário do serviço inválido para atribuição de permissões.'});
+      return;
+    }
+
+    const disks = await detectServerStorageDisks();
+    const target = disks.find((d) => d.mounted && !d.isSystemRoot && d.mountpoint === requestedMount);
+    if (!target || !target.mountpoint) {
+      res.status(404).json({error: 'Disco montado não encontrado ou não permitido.'});
+      return;
+    }
+    if (target.readonly) {
+      res.status(400).json({error: 'Este disco está montado como somente leitura.'});
+      return;
+    }
+
+    const result = await runDiskHelper(['grant-access', target.mountpoint, serviceUser], 15000);
+    if (!result.ok || !result.recordingsDir) {
+      res.status(500).json({error: result.error || 'Falha ao liberar permissão de escrita no disco.'});
+      return;
+    }
+
+    if (activate) {
+      const {config, disk} = activateRecordingDirectory(
+        result.recordingsDir,
+        target.totalBytes,
+        autoAdjustQuota,
+        `Permissão liberada e disco ativado: ${target.model} (${target.devicePath})`,
+      );
+      res.json({config, disk});
+      return;
+    }
+
+    res.json({config: hubState.storageConfig, disk: getStorageDiskStatus()});
   });
 
   app.patch('/api/storage/config', (req, res) => {

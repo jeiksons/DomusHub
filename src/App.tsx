@@ -72,6 +72,9 @@ export default function App() {
     fetchStorageStatus,
     fetchAvailableDisks,
     activateStorageDisk,
+    mountStorageDisk,
+    formatAndMountStorageDisk,
+    grantStorageDiskAccess,
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,
@@ -324,6 +327,9 @@ export default function App() {
                   onFetchStatus={fetchStorageStatus}
                   onFetchDisks={fetchAvailableDisks}
                   onUseDisk={activateStorageDisk}
+                  onMountDisk={mountStorageDisk}
+                  onFormatAndMountDisk={formatAndMountStorageDisk}
+                  onGrantDiskAccess={grantStorageDiskAccess}
                   onUpdateConfig={updateStorageConfig}
                   onUpdateCameraStorage={updateCameraStorage}
                   onRunCleanup={runStorageCleanup}

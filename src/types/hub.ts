@@ -193,12 +193,17 @@ export interface DetectedStorageDisk {
   writable: boolean;
   isSystemRoot: boolean;
   isCurrent: boolean;
+  hasFilesystem?: boolean;
+  canFormat?: boolean;
+  needsPermission?: boolean;
   mountHint: string | null;
 }
 
 export interface StorageDisksResponse {
   scannedAt: string;
   currentDir: string;
+  helperReady: boolean;
+  setupCommand: string;
   disks: DetectedStorageDisk[];
 }
 
