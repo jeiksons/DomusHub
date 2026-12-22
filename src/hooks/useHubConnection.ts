@@ -210,6 +210,29 @@ export function useHubConnection(customBaseUrl: string) {
     [buildHttpUrl],
   );
 
+  const getCameraStreamStatus = useCallback(
+    async (
+      id: string,
+    ): Promise<{
+      active: boolean;
+      frameCount: number;
+      hasFrame: boolean;
+      lastFrameAt: string | null;
+      clients: number;
+      transport: 'tcp' | 'udp';
+      lastError: string | null;
+    } | null> => {
+      try {
+        const res = await fetch(buildHttpUrl(`/api/cameras/${id}/stream-status`));
+        if (!res.ok) return null;
+        return await res.json();
+      } catch {
+        return null;
+      }
+    },
+    [buildHttpUrl],
+  );
+
   const addCameraDevice = useCallback(
     (payload: {
       name: string;
@@ -441,6 +464,7 @@ export function useHubConnection(customBaseUrl: string) {
     captureCameraSnapshot,
     getCameraLiveStreamUrl,
     getCameraLiveFrameUrl,
+    getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,
     getSuggestedSubnet,

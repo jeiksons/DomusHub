@@ -26,6 +26,17 @@ interface CamerasModuleProps {
   onCaptureSnapshot: (id: string) => void;
   onGetLiveStreamUrl: (id: string, cacheBust?: number) => string;
   onGetLiveFrameUrl: (id: string, timestamp: number) => string;
+  onGetStreamStatus?: (
+    id: string,
+  ) => Promise<{
+    active: boolean;
+    frameCount: number;
+    hasFrame: boolean;
+    lastFrameAt: string | null;
+    clients: number;
+    transport: 'tcp' | 'udp';
+    lastError: string | null;
+  } | null>;
   onAddCamera: (payload: {
     name: string;
     room: string;
@@ -71,6 +82,7 @@ export function CamerasModule({
   onCaptureSnapshot,
   onGetLiveStreamUrl,
   onGetLiveFrameUrl,
+  onGetStreamStatus,
   onAddCamera,
   onDeleteCamera,
   onGetSuggestedSubnet,
@@ -85,6 +97,7 @@ export function CamerasModule({
   const [liveRetryKeys, setLiveRetryKeys] = useState<Record<string, number>>({});
   const [liveLoaded, setLiveLoaded] = useState<Record<string, boolean>>({});
   const [liveFailed, setLiveFailed] = useState<Record<string, boolean>>({});
+  const [streamErrors, setStreamErrors] = useState<Record<string, string | null>>({});
   const [fullscreenCamId, setFullscreenCamId] = useState<string | null>(null);
   const [editingRtspId, setEditingRtspId] = useState<string | null>(null);
   const [rtspDraft, setRtspDraft] = useState<string>('');
@@ -148,6 +161,37 @@ export function CamerasModule({
     return () => window.clearTimeout(timer);
   }, [liveFailed]);
 
+  // Consulta o status real do FFmpeg para exibir AO VIVO confiável ou o erro exato da câmera
+  useEffect(() => {
+    if (!onGetStreamStatus) return;
+    const liveCams = cameras.filter(
+      (c) => c.streamMode !== 'snapshot' && isRealRtspUrl(c.rtspUrl),
+    );
+    if (liveCams.length === 0) return;
+
+    let cancelled = false;
+    const poll = async () => {
+      for (const cam of liveCams) {
+        const st = await onGetStreamStatus(cam.id);
+        if (cancelled || !st) continue;
+        if (st.hasFrame && st.frameCount > 0) {
+          setLiveLoaded((prev) => (prev[cam.id] ? prev : {...prev, [cam.id]: true}));
+          setStreamErrors((prev) => (prev[cam.id] === null ? prev : {...prev, [cam.id]: null}));
+        } else if (st.lastError) {
+          setLiveLoaded((prev) => (prev[cam.id] ? {...prev, [cam.id]: false} : prev));
+          setStreamErrors((prev) => (prev[cam.id] === st.lastError ? prev : {...prev, [cam.id]: st.lastError}));
+        }
+      }
+    };
+
+    poll();
+    const timer = window.setInterval(poll, 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [cameras, onGetStreamStatus]);
+
   const getFeedSrc = (cam: CameraDevice): {src: string; isLiveStream: boolean; isAutoSnapshot: boolean} => {
     const real = isRealRtspUrl(cam.rtspUrl);
     if (real && cam.streamMode !== 'snapshot') {
@@ -158,7 +202,12 @@ export function CamerasModule({
       return {src: onGetLiveStreamUrl(cam.id, key), isLiveStream: true, isAutoSnapshot: false};
     }
     if (real && cam.streamMode === 'snapshot') {
-      return {src: onGetLiveFrameUrl(cam.id, snapshotTick), isLiveStream: false, isAutoSnapshot: true};
+      const snapSrc = onGetLiveFrameUrl(cam.id, snapshotTick);
+      return {
+        src: brokenImages[snapSrc] ? cam.imageUrl : snapSrc,
+        isLiveStream: false,
+        isAutoSnapshot: !brokenImages[snapSrc],
+      };
     }
     return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
   };
@@ -169,6 +218,7 @@ export function CamerasModule({
       delete next[cam.id];
       return next;
     });
+    setStreamErrors((prev) => ({...prev, [cam.id]: null}));
     setLiveRetryKeys((prev) => ({...prev, [cam.id]: (prev[cam.id] ?? 0) + 1}));
     setSnapshotTick(Date.now());
     onCaptureSnapshot(cam.id);
@@ -444,6 +494,11 @@ export function CamerasModule({
                         </div>
                       )}
                     </div>
+                    {streamErrors[cam.id] && cam.streamMode !== 'snapshot' && (
+                      <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 font-mono text-xs text-red-700 break-words dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                        Erro RTSP: {streamErrors[cam.id]}
+                      </p>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">

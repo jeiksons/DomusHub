@@ -636,15 +636,19 @@ const MJPEG_BOUNDARY = 'domushubframe';
 interface LiveStreamSession {
   cameraId: string;
   rtspUrl: string;
+  transport: 'tcp' | 'udp';
   proc: ChildProcess;
   clients: Set<express.Response>;
   lastFrame: Buffer | null;
   idleTimer: NodeJS.Timeout | null;
   frameCount: number;
   lastFrameAt: number;
+  lastError: string | null;
 }
 
 const liveStreams = new Map<string, LiveStreamSession>();
+const lastStreamErrors = new Map<string, string>();
+const preferredTransport = new Map<string, 'tcp' | 'udp'>();
 
 function stopLiveStream(camId: string): void {
   const session = liveStreams.get(camId);
@@ -702,25 +706,26 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     stopLiveStream(cam.id);
   }
 
-  // 8 fps em largura 960px garante fluidez em tempo real com baixo uso de CPU no i5
+  // 8 fps em largura 960px + format=yuvj420p para compatibilidade total com FFmpeg 6/7/8
   const fps = 8;
+  const transport = preferredTransport.get(cam.id) ?? 'tcp';
   const proc = spawn(
     'ffmpeg',
     [
       '-hide_banner',
       '-loglevel',
       'error',
-      '-fflags',
-      'nobuffer',
-      '-flags',
-      'low_delay',
       '-rtsp_transport',
-      'tcp',
+      transport,
+      '-analyzeduration',
+      '2000000',
+      '-probesize',
+      '2000000',
       '-i',
       cam.rtspUrl,
       '-an',
       '-vf',
-      `fps=${fps},scale=960:-2`,
+      `fps=${fps},scale=960:-2,format=yuvj420p`,
       '-q:v',
       '6',
       '-f',
@@ -729,20 +734,37 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       'mjpeg',
       'pipe:1',
     ],
-    {stdio: ['ignore', 'pipe', 'ignore']},
+    {stdio: ['ignore', 'pipe', 'pipe']},
   );
 
   const session: LiveStreamSession = {
     cameraId: cam.id,
     rtspUrl: cam.rtspUrl,
+    transport,
     proc,
     clients: new Set(),
     lastFrame: null,
     idleTimer: null,
     frameCount: 0,
     lastFrameAt: 0,
+    lastError: null,
   };
   liveStreams.set(cam.id, session);
+  lastStreamErrors.delete(cam.id);
+
+  let stderrBuffer = '';
+  proc.stderr?.on('data', (chunk: Buffer) => {
+    stderrBuffer = (stderrBuffer + chunk.toString('utf-8')).slice(-1200);
+    const lastLine = stderrBuffer
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .pop();
+    if (lastLine) {
+      session.lastError = lastLine;
+      lastStreamErrors.set(cam.id, lastLine);
+    }
+  });
 
   let pending: Buffer = Buffer.alloc(0);
   proc.stdout?.on('data', (chunk: Buffer) => {
@@ -768,6 +790,8 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       session.lastFrame = frame;
       session.frameCount += 1;
       session.lastFrameAt = Date.now();
+      session.lastError = null;
+      lastStreamErrors.delete(cam.id);
 
       for (const client of Array.from(session.clients)) {
         if (!writeMjpegFrame(client, frame)) {
@@ -784,6 +808,22 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
     }
+
+    // Se a câmera rejeitou RTSP TCP (erro 461 / Unsupported transport), alterna automaticamente para UDP
+    if (
+      session.frameCount === 0 &&
+      session.transport === 'tcp' &&
+      session.lastError &&
+      /461|unsupported transport/i.test(session.lastError)
+    ) {
+      preferredTransport.set(cam.id, 'udp');
+    }
+
+    if (session.frameCount === 0 && session.lastError) {
+      console.warn(`[live.mjpeg] ${cam.name} (${cam.id}) falhou [${session.transport}]: ${session.lastError}`);
+      appendLog('Câmeras', `RTSP ${session.transport.toUpperCase()}`, `Falha ao abrir vídeo ao vivo de ${cam.name}`, session.lastError);
+    }
+
     for (const client of session.clients) {
       try {
         if (!client.writableEnded && !client.destroyed) client.end();
@@ -795,7 +835,11 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
   };
 
   proc.on('exit', cleanup);
-  proc.on('error', cleanup);
+  proc.on('error', (err) => {
+    session.lastError = err.message;
+    lastStreamErrors.set(cam.id, err.message);
+    cleanup();
+  });
   return session;
 }
 
@@ -1778,6 +1822,8 @@ async function startServer(): Promise<void> {
       cam.rtspUrl,
     );
     if (previousRtsp !== cam.rtspUrl) {
+      preferredTransport.delete(cam.id);
+      lastStreamErrors.delete(cam.id);
       stopLiveStream(cam.id);
     }
     syncCameraRecorder(cam);
@@ -1815,12 +1861,35 @@ async function startServer(): Promise<void> {
       writeMjpegFrame(res, session.lastFrame);
     }
 
+    // IMPORTANTE: usar res.on('close'), nunca req.on('close') — no Node 18+/22+
+    // req.on('close') dispara imediatamente em requisições GET, derrubando o stream.
+    let detached = false;
     const detach = () => {
+      if (detached) return;
+      detached = true;
       session.clients.delete(res);
       scheduleLiveStreamIdleStop(cam.id);
     };
-    req.on('close', detach);
+    res.on('close', detach);
     res.on('error', detach);
+  });
+
+  app.get('/api/cameras/:id/stream-status', (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const session = liveStreams.get(cam.id);
+    res.json({
+      active: Boolean(session),
+      frameCount: session?.frameCount ?? 0,
+      hasFrame: Boolean(session?.lastFrame),
+      lastFrameAt: session?.lastFrameAt ? new Date(session.lastFrameAt).toISOString() : null,
+      clients: session?.clients.size ?? 0,
+      transport: session?.transport ?? preferredTransport.get(cam.id) ?? 'tcp',
+      lastError: session?.lastError ?? lastStreamErrors.get(cam.id) ?? null,
+    });
   });
 
   // Frame JPEG atualizado sob demanda (para modo Snapshots com atualização contínua sem gravar log)
@@ -2400,6 +2469,8 @@ async function startServer(): Promise<void> {
     }
     const [removed] = hubState.cameras.splice(idx, 1);
     stopLiveStream(removed.id);
+    preferredTransport.delete(removed.id);
+    lastStreamErrors.delete(removed.id);
     stopCameraRecorder(removed.id);
     const log = appendLog('Câmeras', removed.streamMode.toUpperCase(), `Câmera "${removed.name}" removida`, removed.id);
     broadcastStateUpdate(log);

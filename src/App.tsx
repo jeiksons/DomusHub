@@ -54,6 +54,7 @@ export default function App() {
     captureCameraSnapshot,
     getCameraLiveStreamUrl,
     getCameraLiveFrameUrl,
+    getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,
     getSuggestedSubnet,
@@ -255,6 +256,7 @@ export default function App() {
                   onCaptureSnapshot={captureCameraSnapshot}
                   onGetLiveStreamUrl={getCameraLiveStreamUrl}
                   onGetLiveFrameUrl={getCameraLiveFrameUrl}
+                  onGetStreamStatus={getCameraStreamStatus}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
                   onGetSuggestedSubnet={getSuggestedSubnet}
