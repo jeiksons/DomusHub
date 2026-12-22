@@ -1,3 +1,4 @@
+import {execFile} from 'child_process';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -20,8 +21,42 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, 'data');
+const STREAMS_DIR = path.resolve(__dirname, 'streams');
 const STATE_FILE = path.join(DATA_DIR, 'hub_state.json');
 const RULES_FILE = path.join(DATA_DIR, 'rules.json');
+
+if (!fs.existsSync(STREAMS_DIR)) {
+  fs.mkdirSync(STREAMS_DIR, {recursive: true});
+}
+
+function isValidRtspUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'rtsp:' || parsed.protocol === 'rtsps:';
+  } catch {
+    return false;
+  }
+}
+
+function captureRtspSnapshot(camId: string, rtspUrl: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const safeId = camId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const fileName = `${safeId}_snapshot.jpg`;
+    const outputPath = path.join(STREAMS_DIR, fileName);
+    execFile(
+      'ffmpeg',
+      ['-y', '-rtsp_transport', 'tcp', '-i', rtspUrl, '-frames:v', '1', '-q:v', '4', outputPath],
+      {timeout: 10000},
+      (err) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        resolve(`/streams/${fileName}?t=${Date.now()}`);
+      },
+    );
+  });
+}
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -861,16 +896,31 @@ async function startServer(): Promise<void> {
     res.json(cam);
   });
 
-  app.post('/api/cameras/:id/snapshot', (req, res) => {
+  app.use('/streams', express.static(STREAMS_DIR));
+
+  app.post('/api/cameras/:id/snapshot', async (req, res) => {
     const cam = hubState.cameras.find((c) => c.id === req.params.id);
     if (!cam) {
       res.status(404).json({error: 'Câmera não encontrada'});
       return;
     }
+
+    let snapshotMode = 'Snapshot registrado';
+    if (isValidRtspUrl(cam.rtspUrl) && !cam.rtspUrl.includes('****')) {
+      try {
+        cam.imageUrl = await captureRtspSnapshot(cam.id, cam.rtspUrl);
+        snapshotMode = 'RTSP FFmpeg';
+      } catch (err) {
+        snapshotMode = 'Falha RTSP';
+        const reason = err instanceof Error ? err.message : 'erro ffmpeg';
+        appendLog('Câmeras', 'FFmpeg', `Erro ao capturar ${cam.name}`, reason);
+      }
+    }
+
     cam.lastSnapshotAt = nowIso();
     const log = appendLog(
       'Câmeras',
-      'RTSP Snapshot',
+      snapshotMode,
       `Snapshot capturado de ${cam.name}`,
       `${cam.resolution} · ${cam.lastSnapshotAt}`,
     );
@@ -878,7 +928,7 @@ async function startServer(): Promise<void> {
     res.json(cam);
   });
 
-  app.post('/api/cameras', (req, res) => {
+  app.post('/api/cameras', async (req, res) => {
     const body = req.body ?? {};
     const name = String(body.name || '').trim();
     const room = String(body.room || 'Área Externa').trim();
@@ -894,6 +944,16 @@ async function startServer(): Promise<void> {
     }
 
     const id = createId('cam');
+    let imageUrl = '/src/assets/images/cam_entrada_garagem_1797552185555.jpg';
+    if (isValidRtspUrl(rtspUrl) && !rtspUrl.includes('****')) {
+      try {
+        imageUrl = await captureRtspSnapshot(id, rtspUrl);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'erro ffmpeg';
+        appendLog('Câmeras', 'FFmpeg', `Snapshot inicial falhou para ${name}`, reason);
+      }
+    }
+
     const cam: CameraDevice = {
       id,
       name,
@@ -906,7 +966,7 @@ async function startServer(): Promise<void> {
       motionDetection: Boolean(body.motionDetection),
       recording: Boolean(body.recording),
       online: true,
-      imageUrl: '/src/assets/images/cam_entrada_garagem_1797552185555.jpg',
+      imageUrl,
       lastSnapshotAt: nowIso(),
     };
 

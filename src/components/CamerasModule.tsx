@@ -134,7 +134,7 @@ export function CamerasModule({
         <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
           {cameras.map((cam) => {
             const isBusy = Boolean(busyIds[cam.id]);
-            const isBroken = Boolean(brokenImages[cam.id]);
+            const isBroken = Boolean(brokenImages[cam.imageUrl]);
             const isEditingRtsp = editingRtspId === cam.id;
 
             return (
@@ -148,7 +148,7 @@ export function CamerasModule({
                       src={cam.imageUrl}
                       alt={`Transmissão da câmera ${cam.name}`}
                       referrerPolicy="no-referrer"
-                      onError={() => setBrokenImages((prev) => ({...prev, [cam.id]: true}))}
+                      onError={() => setBrokenImages((prev) => ({...prev, [cam.imageUrl]: true}))}
                       className="h-full w-full object-cover"
                     />
                   ) : (
