@@ -64,6 +64,53 @@ export interface MediaDevice {
 
 export type StreamMode = 'snapshot' | 'hls' | 'webrtc';
 
+export type PtzAction =
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'leftUp'
+  | 'rightUp'
+  | 'leftDown'
+  | 'rightDown'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'focusNear'
+  | 'focusFar'
+  | 'stop'
+  | 'gotoPreset'
+  | 'setPreset';
+
+export interface PtzPreset {
+  id: number;
+  name: string;
+}
+
+export type MosaicLayout = '1x1' | '2x2' | '3x3' | '4x4' | '1+5';
+
+export interface MosaicPlan {
+  id: string;
+  name: string;
+  layout: MosaicLayout;
+  slots: Array<string | null>;
+  tourEnabled: boolean;
+}
+
+export interface EmapCameraPin {
+  cameraId: string;
+  x: number;
+  y: number;
+  angle: number;
+  fov: number;
+}
+
+export interface EmapFloor {
+  id: string;
+  name: string;
+  imageUrl: string | null;
+  pins: EmapCameraPin[];
+}
+
 export interface CameraDevice {
   id: string;
   name: string;
@@ -82,6 +129,9 @@ export interface CameraDevice {
   retentionDays?: number;
   loopRecording?: boolean;
   hasCredentials?: boolean;
+  ptzEnabled?: boolean;
+  ptzPort?: number;
+  ptzPresets?: PtzPreset[];
 }
 
 export interface StorageConfig {
@@ -216,6 +266,8 @@ export interface HubState {
   lighting: LightingDevice[];
   media: MediaDevice[];
   cameras: CameraDevice[];
+  mosaicPlans?: MosaicPlan[];
+  emaps?: EmapFloor[];
   routines: RoutineRule[];
   logs: HubLogEntry[];
   storageConfig: StorageConfig;

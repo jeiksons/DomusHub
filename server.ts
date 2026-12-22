@@ -1,4 +1,5 @@
 import {execFile, spawn, type ChildProcess} from 'child_process';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -11,11 +12,16 @@ import type {
   CameraDevice,
   CameraStorageUsage,
   ClimateDevice,
+  EmapCameraPin,
+  EmapFloor,
   HubLogEntry,
   HubModuleCategory,
   HubState,
   LightingDevice,
   MediaDevice,
+  MosaicLayout,
+  MosaicPlan,
+  PtzAction,
   RecordingItem,
   RecordingProbeResponse,
   RoutineRule,
@@ -28,6 +34,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, 'data');
+const EMAPS_DIR = path.join(DATA_DIR, 'emaps');
 const STREAMS_DIR = path.resolve(__dirname, 'streams');
 const DEFAULT_RECORDINGS_DIR = path.resolve(__dirname, 'recordings');
 const STATE_FILE = path.join(DATA_DIR, 'hub_state.json');
@@ -678,6 +685,191 @@ function sanitizeStateForClient(state: HubState): HubState {
       payload: maskRtspSecrets(entry.payload),
     })),
   };
+}
+
+const VALID_MOSAIC_LAYOUTS = new Set<MosaicLayout>(['1x1', '2x2', '3x3', '4x4', '1+5']);
+const MOSAIC_SLOT_COUNTS: Record<MosaicLayout, number> = {
+  '1x1': 1,
+  '2x2': 4,
+  '3x3': 9,
+  '4x4': 16,
+  '1+5': 6,
+};
+
+const PTZ_CODE_MAP: Partial<Record<PtzAction, string>> = {
+  up: 'Up',
+  down: 'Down',
+  left: 'Left',
+  right: 'Right',
+  leftUp: 'LeftUp',
+  rightUp: 'RightUp',
+  leftDown: 'LeftDown',
+  rightDown: 'RightDown',
+  zoomIn: 'ZoomTele',
+  zoomOut: 'ZoomWide',
+  focusNear: 'FocusNear',
+  focusFar: 'FocusFar',
+};
+
+function md5Hex(input: string): string {
+  return crypto.createHash('md5').update(input).digest('hex');
+}
+
+function parseDigestChallenge(header: string): Record<string, string> | null {
+  if (!/^Digest\s+/i.test(header)) return null;
+  const params: Record<string, string> = {};
+  const regex = /(\w+)=(?:"([^"]*)"|([^\s,]+))/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(header.slice(7))) !== null) {
+    params[match[1].toLowerCase()] = match[2] ?? match[3] ?? '';
+  }
+  return params.realm && params.nonce ? params : null;
+}
+
+function httpGetRaw(
+  host: string,
+  port: number,
+  reqPath: string,
+  headers: Record<string, string>,
+  timeoutMs = 4000,
+): Promise<{status: number; headers: http.IncomingHttpHeaders; body: string}> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {host, port, path: reqPath, method: 'GET', headers, timeout: timeoutMs},
+      (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          if (body.length < 4096) body += chunk;
+        });
+        res.on('end', () => {
+          resolve({status: res.statusCode ?? 0, headers: res.headers, body});
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error('Tempo esgotado ao comunicar com a câmera (HTTP PTZ)'));
+    });
+    req.on('error', (err) => reject(err));
+    req.end();
+  });
+}
+
+async function sendIntelbrasPtzCgi(
+  host: string,
+  port: number,
+  user: string,
+  pass: string,
+  reqPath: string,
+): Promise<{ok: boolean; status: number; body: string}> {
+  const first = await httpGetRaw(host, port, reqPath, {});
+  if (first.status >= 200 && first.status < 300) {
+    return {ok: true, status: first.status, body: first.body.trim()};
+  }
+  if (first.status !== 401) {
+    return {ok: false, status: first.status, body: first.body.trim()};
+  }
+
+  const wwwAuth = String(first.headers['www-authenticate'] ?? '');
+  const digest = parseDigestChallenge(wwwAuth);
+  if (digest) {
+    const realm = digest.realm;
+    const nonce = digest.nonce;
+    const qop = digest.qop?.split(',')[0]?.trim();
+    const ha1 = md5Hex(`${user}:${realm}:${pass}`);
+    const ha2 = md5Hex(`GET:${reqPath}`);
+    let authHeader: string;
+    if (qop === 'auth') {
+      const nc = '00000001';
+      const cnonce = crypto.randomBytes(8).toString('hex');
+      const response = md5Hex(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`);
+      authHeader = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${reqPath}", qop=${qop}, nc=${nc}, cnonce="${cnonce}", response="${response}"`;
+    } else {
+      const response = md5Hex(`${ha1}:${nonce}:${ha2}`);
+      authHeader = `Digest username="${user}", realm="${realm}", nonce="${nonce}", uri="${reqPath}", response="${response}"`;
+    }
+    const second = await httpGetRaw(host, port, reqPath, {Authorization: authHeader});
+    return {
+      ok: second.status >= 200 && second.status < 300,
+      status: second.status,
+      body: second.body.trim(),
+    };
+  }
+
+  const basic = Buffer.from(`${user}:${pass}`).toString('base64');
+  const second = await httpGetRaw(host, port, reqPath, {Authorization: `Basic ${basic}`});
+  return {
+    ok: second.status >= 200 && second.status < 300,
+    status: second.status,
+    body: second.body.trim(),
+  };
+}
+
+function safeDecodeCred(val: string): string {
+  try {
+    return decodeURIComponent(val);
+  } catch {
+    return val;
+  }
+}
+
+function createDefaultMosaicPlans(cameras: CameraDevice[]): MosaicPlan[] {
+  const ids = cameras.map((c) => c.id);
+  const pad = (list: string[], count: number): Array<string | null> =>
+    Array.from({length: count}, (_, i) => list[i] ?? null);
+  return [
+    {
+      id: 'mosaic-geral',
+      name: 'Visão Geral',
+      layout: '2x2',
+      slots: pad(ids, 4),
+      tourEnabled: true,
+    },
+    {
+      id: 'mosaic-destaque',
+      name: 'Destaque + Perímetro',
+      layout: '1+5',
+      slots: pad(ids, 6),
+      tourEnabled: false,
+    },
+  ];
+}
+
+function createDefaultEmaps(cameras: CameraDevice[]): EmapFloor[] {
+  const pins: EmapCameraPin[] = cameras.slice(0, 6).map((c, idx) => ({
+    cameraId: c.id,
+    x: 20 + (idx % 3) * 30,
+    y: idx < 3 ? 32 : 70,
+    angle: idx < 3 ? 90 : 270,
+    fov: 65,
+  }));
+  return [
+    {
+      id: 'emap-principal',
+      name: 'Planta Principal',
+      imageUrl: null,
+      pins,
+    },
+  ];
+}
+
+function ensureEmapsDir(): void {
+  if (!fs.existsSync(EMAPS_DIR)) {
+    fs.mkdirSync(EMAPS_DIR, {recursive: true});
+  }
+}
+
+function deleteEmapImageFile(imageUrl: string | null | undefined): void {
+  if (!imageUrl || !imageUrl.startsWith('/emaps/')) return;
+  const filename = path.basename(imageUrl);
+  const fullPath = path.join(EMAPS_DIR, filename);
+  if (fs.existsSync(fullPath)) {
+    try {
+      fs.unlinkSync(fullPath);
+    } catch {
+      // ignore cleanup error
+    }
+  }
 }
 
 function syncCameraRecorder(cam: CameraDevice): void {
@@ -1577,6 +1769,8 @@ function createInitialState(): HubState {
     lighting,
     media,
     cameras,
+    mosaicPlans: createDefaultMosaicPlans(cameras),
+    emaps: createDefaultEmaps(cameras),
     routines,
     logs,
     storageConfig: createDefaultStorageConfig(),
@@ -1606,7 +1800,16 @@ function loadState(): HubState {
           quotaGb: typeof cam.quotaGb === 'number' ? cam.quotaGb : 20,
           retentionDays: typeof cam.retentionDays === 'number' ? cam.retentionDays : 7,
           loopRecording: typeof cam.loopRecording === 'boolean' ? cam.loopRecording : true,
+          ptzEnabled: typeof cam.ptzEnabled === 'boolean' ? cam.ptzEnabled : true,
+          ptzPort: typeof cam.ptzPort === 'number' ? cam.ptzPort : 80,
+          ptzPresets: Array.isArray(cam.ptzPresets) ? cam.ptzPresets : [],
         }));
+        if (!Array.isArray(parsed.mosaicPlans) || parsed.mosaicPlans.length === 0) {
+          parsed.mosaicPlans = createDefaultMosaicPlans(parsed.cameras);
+        }
+        if (!Array.isArray(parsed.emaps) || parsed.emaps.length === 0) {
+          parsed.emaps = createDefaultEmaps(parsed.cameras);
+        }
         parsed.logs = (parsed.logs ?? []).map((entry) => ({
           ...entry,
           message: maskRtspSecrets(entry.message),
@@ -1832,8 +2035,10 @@ function runSchedulerTick(): void {
 }
 
 async function startServer(): Promise<void> {
+  ensureEmapsDir();
   const app = express();
-  app.use(express.json());
+  app.use(express.json({limit: '12mb'}));
+  app.use('/emaps', express.static(EMAPS_DIR));
 
   // REST API routes (FastAPI-compatible paths)
   app.get('/api/health', (_req, res) => {
@@ -2006,6 +2211,10 @@ async function startServer(): Promise<void> {
     }
     if (typeof body.motionDetection === 'boolean') cam.motionDetection = body.motionDetection;
     if (typeof body.recording === 'boolean') cam.recording = body.recording;
+    if (typeof body.ptzEnabled === 'boolean') cam.ptzEnabled = body.ptzEnabled;
+    if (typeof body.ptzPort === 'number' && Number.isFinite(body.ptzPort)) {
+      cam.ptzPort = Math.max(1, Math.min(65535, Math.round(body.ptzPort)));
+    }
     const previousRtsp = cam.rtspUrl;
     if (typeof body.rtspUrl === 'string' && body.rtspUrl.trim()) {
       cam.rtspUrl = mergeRtspUrlKeepingPassword(cam.rtspUrl, body.rtspUrl.trim());
@@ -2026,6 +2235,333 @@ async function startServer(): Promise<void> {
     syncCameraRecorder(cam);
     broadcastStateUpdate(log);
     res.json(sanitizeCameraForClient(cam));
+  });
+
+  // Batch record/stop all real cameras (SIM Next style)
+  app.post('/api/cameras/batch-record', (req, res) => {
+    const recording = Boolean(req.body?.recording);
+    let affected = 0;
+    for (const cam of hubState.cameras) {
+      if (isConfiguredRtspUrl(cam.rtspUrl) || !recording) {
+        if (cam.recording !== recording) {
+          cam.recording = recording;
+          syncCameraRecorder(cam);
+          affected++;
+        }
+      }
+    }
+    const log = appendLog(
+      'Câmeras',
+      'REC',
+      recording
+        ? `Gravação iniciada em lote (${affected} câmera(s))`
+        : `Gravação interrompida em lote (${affected} câmera(s))`,
+      `recording=${recording} · affected=${affected}`,
+    );
+    broadcastStateUpdate(log);
+    res.json({recording, affected, cameras: hubState.cameras.map(sanitizeCameraForClient)});
+  });
+
+  // Switch Intelbras/Dahua stream profile: main (subtype=0) <-> sub (subtype=1)
+  app.post('/api/cameras/:id/quality', (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const profile = req.body?.profile === 'sub' ? 'sub' : 'main';
+    const nextSubtype = profile === 'sub' ? '1' : '0';
+    if (!/subtype=[01]/i.test(cam.rtspUrl)) {
+      res.status(400).json({
+        error: 'Esta URL RTSP não usa parâmetro subtype=0/1 (Intelbras/Dahua). Edite a URL manualmente.',
+      });
+      return;
+    }
+    const updated = cam.rtspUrl.replace(/subtype=[01]/i, `subtype=${nextSubtype}`);
+    if (updated !== cam.rtspUrl) {
+      cam.rtspUrl = updated;
+      stopLiveStream(cam.id);
+      syncCameraRecorder(cam);
+      const log = appendLog(
+        'Câmeras',
+        'RTSP',
+        `Qualidade de ${cam.name} alterada para ${profile === 'sub' ? 'Sub-fluxo (leve)' : 'Principal (HD)'}`,
+        maskRtspUrl(cam.rtspUrl),
+      );
+      broadcastStateUpdate(log);
+    }
+    res.json({profile, camera: sanitizeCameraForClient(cam)});
+  });
+
+  // Real Intelbras/Dahua CGI PTZ controller (Digest/Basic Auth without exposing credentials)
+  app.post('/api/cameras/:id/ptz', async (req, res) => {
+    const cam = hubState.cameras.find((c) => c.id === req.params.id);
+    if (!cam) {
+      res.status(404).json({error: 'Câmera não encontrada'});
+      return;
+    }
+    const action = String(req.body?.action ?? '') as PtzAction;
+    const speed = Math.max(1, Math.min(8, Number(req.body?.speed) || 4));
+    const presetId = Math.max(1, Math.min(255, Number(req.body?.presetId) || 1));
+    const presetName =
+      typeof req.body?.presetName === 'string' && req.body.presetName.trim()
+        ? req.body.presetName.trim().slice(0, 40)
+        : `Preset ${presetId}`;
+
+    if (action === 'setPreset') {
+      const current = Array.isArray(cam.ptzPresets) ? [...cam.ptzPresets] : [];
+      const existingIdx = current.findIndex((p) => p.id === presetId);
+      if (existingIdx >= 0) {
+        current[existingIdx] = {id: presetId, name: presetName};
+      } else {
+        current.push({id: presetId, name: presetName});
+      }
+      current.sort((a, b) => a.id - b.id);
+      cam.ptzPresets = current;
+      broadcastStateUpdate(
+        appendLog('Câmeras', 'PTZ', `Preset ${presetId} (${presetName}) salvo em ${cam.name}`, `preset=${presetId}`),
+      );
+    }
+
+    if (!isConfiguredRtspUrl(cam.rtspUrl)) {
+      res.status(422).json({
+        error: 'Configure uma URL RTSP real para enviar comandos PTZ à câmera física.',
+        presets: cam.ptzPresets ?? [],
+      });
+      return;
+    }
+
+    const parts = splitRtspUrl(cam.rtspUrl);
+    if (!parts) {
+      res.status(422).json({error: 'URL RTSP inválida para extrair IP da câmera.'});
+      return;
+    }
+
+    const host = parts.hostPort.split(':')[0];
+    const httpPort = cam.ptzPort && Number.isFinite(cam.ptzPort) ? cam.ptzPort : 80;
+    const user = safeDecodeCred(parts.user);
+    const pass = safeDecodeCred(parts.pass ?? '');
+
+    const channelMatch = /[?&]channel=(\d+)/i.exec(parts.pathPart);
+    const channel = channelMatch ? channelMatch[1] : '1';
+
+    let reqPath: string;
+    if (action === 'stop') {
+      reqPath = `/cgi-bin/ptz.cgi?action=stop&channel=${channel}&code=Up&arg1=0&arg2=0&arg3=0`;
+    } else if (action === 'gotoPreset') {
+      reqPath = `/cgi-bin/ptz.cgi?action=start&channel=${channel}&code=GotoPreset&arg1=0&arg2=${presetId}&arg3=0`;
+    } else if (action === 'setPreset') {
+      reqPath = `/cgi-bin/ptz.cgi?action=start&channel=${channel}&code=SetPreset&arg1=0&arg2=${presetId}&arg3=0`;
+    } else {
+      const code = PTZ_CODE_MAP[action];
+      if (!code) {
+        res.status(400).json({error: 'Comando PTZ inválido.'});
+        return;
+      }
+      const isZoomOrFocus = code.startsWith('Zoom') || code.startsWith('Focus');
+      const arg1 = isZoomOrFocus ? 0 : speed;
+      const arg2 = speed;
+      reqPath = `/cgi-bin/ptz.cgi?action=start&channel=${channel}&code=${code}&arg1=${arg1}&arg2=${arg2}&arg3=0`;
+    }
+
+    try {
+      const result = await sendIntelbrasPtzCgi(host, httpPort, user, pass, reqPath);
+      if (!result.ok) {
+        res.status(502).json({
+          error: `Câmera respondeu HTTP ${result.status}. Verifique se o PTZ HTTP (porta ${httpPort}) está ativo.`,
+          status: result.status,
+          presets: cam.ptzPresets ?? [],
+        });
+        return;
+      }
+      if (action === 'gotoPreset') {
+        appendLog('Câmeras', 'PTZ', `${cam.name} movida para Preset ${presetId}`, `channel=${channel}`);
+        broadcastStateUpdate();
+      }
+      res.json({ok: true, action, channel, presets: cam.ptzPresets ?? []});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Falha de comunicação PTZ';
+      res.status(502).json({
+        error: maskRtspSecrets(message),
+        presets: cam.ptzPresets ?? [],
+      });
+    }
+  });
+
+  // Mosaic Plans (SIM Next Views / Favoritos)
+  app.post('/api/mosaics', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    const layoutRaw = String(req.body?.layout ?? '2x2') as MosaicLayout;
+    const layout: MosaicLayout = VALID_MOSAIC_LAYOUTS.has(layoutRaw) ? layoutRaw : '2x2';
+    const slotCount = MOSAIC_SLOT_COUNTS[layout];
+    const incomingSlots = Array.isArray(req.body?.slots) ? req.body.slots : [];
+    const slots: Array<string | null> = Array.from({length: slotCount}, (_, idx) => {
+      const val = incomingSlots[idx];
+      return typeof val === 'string' && hubState.cameras.some((c) => c.id === val) ? val : null;
+    });
+    if (!name) {
+      res.status(400).json({error: 'Informe um nome para o plano de visualização.'});
+      return;
+    }
+    const plan: MosaicPlan = {
+      id: createId('mosaic'),
+      name: name.slice(0, 48),
+      layout,
+      slots,
+      tourEnabled: Boolean(req.body?.tourEnabled),
+    };
+    hubState.mosaicPlans = [...(hubState.mosaicPlans ?? []), plan];
+    broadcastStateUpdate(
+      appendLog('Câmeras', 'MOSAICO', `Plano de visualização "${plan.name}" criado (${layout})`, `slots=${slotCount}`),
+    );
+    res.status(201).json(plan);
+  });
+
+  app.patch('/api/mosaics/:id', (req, res) => {
+    const plans = hubState.mosaicPlans ?? [];
+    const plan = plans.find((p) => p.id === req.params.id);
+    if (!plan) {
+      res.status(404).json({error: 'Plano de visualização não encontrado.'});
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      plan.name = req.body.name.trim().slice(0, 48);
+    }
+    if (typeof req.body?.layout === 'string' && VALID_MOSAIC_LAYOUTS.has(req.body.layout as MosaicLayout)) {
+      plan.layout = req.body.layout as MosaicLayout;
+    }
+    if (typeof req.body?.tourEnabled === 'boolean') {
+      plan.tourEnabled = req.body.tourEnabled;
+    }
+    const slotCount = MOSAIC_SLOT_COUNTS[plan.layout];
+    if (Array.isArray(req.body?.slots)) {
+      plan.slots = Array.from({length: slotCount}, (_, idx) => {
+        const val = req.body.slots[idx];
+        return typeof val === 'string' && hubState.cameras.some((c) => c.id === val) ? val : null;
+      });
+    } else if (plan.slots.length !== slotCount) {
+      plan.slots = Array.from({length: slotCount}, (_, idx) => plan.slots[idx] ?? null);
+    }
+    broadcastStateUpdate();
+    res.json(plan);
+  });
+
+  app.delete('/api/mosaics/:id', (req, res) => {
+    const plans = hubState.mosaicPlans ?? [];
+    const idx = plans.findIndex((p) => p.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({error: 'Plano de visualização não encontrado.'});
+      return;
+    }
+    const [removed] = plans.splice(idx, 1);
+    hubState.mosaicPlans = plans;
+    broadcastStateUpdate(
+      appendLog('Câmeras', 'MOSAICO', `Plano "${removed.name}" removido`, removed.id),
+    );
+    res.json({ok: true});
+  });
+
+  // E-Maps (Electronic floorplans with camera pins & FOV cones)
+  app.post('/api/emaps', (req, res) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+    if (!name) {
+      res.status(400).json({error: 'Informe um nome para o mapa.'});
+      return;
+    }
+    const floor: EmapFloor = {
+      id: createId('emap'),
+      name: name.slice(0, 48),
+      imageUrl: null,
+      pins: [],
+    };
+    hubState.emaps = [...(hubState.emaps ?? []), floor];
+    broadcastStateUpdate(
+      appendLog('Câmeras', 'E-MAP', `Mapa "${floor.name}" criado`, floor.id),
+    );
+    res.status(201).json(floor);
+  });
+
+  app.patch('/api/emaps/:id', (req, res) => {
+    const floor = (hubState.emaps ?? []).find((m) => m.id === req.params.id);
+    if (!floor) {
+      res.status(404).json({error: 'Mapa não encontrado.'});
+      return;
+    }
+    if (typeof req.body?.name === 'string' && req.body.name.trim()) {
+      floor.name = req.body.name.trim().slice(0, 48);
+    }
+    if (Array.isArray(req.body?.pins)) {
+      const validIds = new Set(hubState.cameras.map((c) => c.id));
+      floor.pins = req.body.pins
+        .filter((p: unknown): p is EmapCameraPin => Boolean(p && typeof (p as EmapCameraPin).cameraId === 'string'))
+        .filter((p: EmapCameraPin) => validIds.has(p.cameraId))
+        .map((p: EmapCameraPin) => ({
+          cameraId: p.cameraId,
+          x: Math.max(0, Math.min(100, Number(p.x) || 50)),
+          y: Math.max(0, Math.min(100, Number(p.y) || 50)),
+          angle: ((Number(p.angle) || 0) % 360 + 360) % 360,
+          fov: Math.max(20, Math.min(140, Number(p.fov) || 65)),
+        }));
+    }
+    broadcastStateUpdate();
+    res.json(floor);
+  });
+
+  app.post('/api/emaps/:id/image', (req, res) => {
+    const floor = (hubState.emaps ?? []).find((m) => m.id === req.params.id);
+    if (!floor) {
+      res.status(404).json({error: 'Mapa não encontrado.'});
+      return;
+    }
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    const match = /^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)$/i.exec(dataUrl);
+    if (!match) {
+      res.status(400).json({error: 'Formato inválido. Envie uma imagem PNG, JPG ou WebP.'});
+      return;
+    }
+    const ext = match[1].toLowerCase() === 'jpeg' ? 'jpg' : match[1].toLowerCase();
+    const buffer = Buffer.from(match[2], 'base64');
+    if (buffer.length > 8 * 1024 * 1024) {
+      res.status(413).json({error: 'Imagem muito grande. Limite máximo: 8 MB.'});
+      return;
+    }
+    ensureEmapsDir();
+    deleteEmapImageFile(floor.imageUrl);
+    const filename = `${floor.id}-${Date.now()}.${ext}`;
+    fs.writeFileSync(path.join(EMAPS_DIR, filename), buffer);
+    floor.imageUrl = `/emaps/${filename}`;
+    broadcastStateUpdate(
+      appendLog('Câmeras', 'E-MAP', `Planta baixa atualizada em "${floor.name}"`, filename),
+    );
+    res.json(floor);
+  });
+
+  app.delete('/api/emaps/:id/image', (req, res) => {
+    const floor = (hubState.emaps ?? []).find((m) => m.id === req.params.id);
+    if (!floor) {
+      res.status(404).json({error: 'Mapa não encontrado.'});
+      return;
+    }
+    deleteEmapImageFile(floor.imageUrl);
+    floor.imageUrl = null;
+    broadcastStateUpdate();
+    res.json(floor);
+  });
+
+  app.delete('/api/emaps/:id', (req, res) => {
+    const emaps = hubState.emaps ?? [];
+    const idx = emaps.findIndex((m) => m.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({error: 'Mapa não encontrado.'});
+      return;
+    }
+    const [removed] = emaps.splice(idx, 1);
+    deleteEmapImageFile(removed.imageUrl);
+    hubState.emaps = emaps;
+    broadcastStateUpdate(
+      appendLog('Câmeras', 'E-MAP', `Mapa "${removed.name}" removido`, removed.id),
+    );
+    res.json({ok: true});
   });
 
   app.use('/streams', express.static(STREAMS_DIR));

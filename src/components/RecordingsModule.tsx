@@ -107,6 +107,7 @@ export function RecordingsModule({
   const [clipEnd, setClipEnd] = useState<number>(0);
   const [clipError, setClipError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [playbackSpeed, setPlaybackSpeed] = useState<number>(1);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
@@ -201,7 +202,40 @@ export function RecordingsModule({
     };
   }, [onProbeRecording, selectedItem]);
 
+  const timelineDateKey = useMemo(() => {
+    if (dateFilter !== 'all') return dateFilter;
+    return selectedItem?.dateKey ?? data?.dates[0] ?? '';
+  }, [dateFilter, selectedItem, data]);
+
+  const timelineBlocks = useMemo(() => {
+    if (!data || !timelineDateKey) return [];
+    return data.items
+      .filter((item) => item.dateKey === timelineDateKey)
+      .map((item) => {
+        const dt = new Date(item.modifiedAt);
+        const startMinutes = dt.getHours() * 60 + dt.getMinutes();
+        const durationMin = item.isVideo ? 10 : 3;
+        const leftPct = Math.max(0, Math.min(99, (startMinutes / 1440) * 100));
+        const widthPct = Math.max(0.8, Math.min(100 - leftPct, (durationMin / 1440) * 100));
+        const kind: 'video' | 'motion' | 'snapshot' = !item.isVideo
+          ? 'snapshot'
+          : /mov|motion|alarm/i.test(item.fileName)
+            ? 'motion'
+            : 'video';
+        return {item, leftPct, widthPct, kind, timeLabel: dt.toLocaleTimeString('pt-BR', {hour: '2-digit', minute: '2-digit'})};
+      });
+  }, [data, timelineDateKey]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
+  }, [playbackSpeed, selectedItem]);
+
   const handleVideoLoadedMetadata = () => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
     const dur = videoRef.current?.duration;
     if (dur && Number.isFinite(dur) && dur > 0) {
       setVideoDuration(dur);
@@ -448,6 +482,80 @@ export function RecordingsModule({
         </div>
       </section>
 
+      {/* Linha do Tempo 24h (estilo SIM Next Playback) */}
+      {data && timelineDateKey && (
+        <section className="rounded-xl border border-slate-200 bg-white px-5 py-4 space-y-2.5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-display font-semibold text-slate-900 dark:text-slate-100">
+              Linha do Tempo 24h ·{' '}
+              <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                {formatDateLabel(timelineDateKey)} ({timelineBlocks.length} registros)
+              </span>
+            </span>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
+                Contínua
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-amber-500" />
+                Movimento / Evento
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-emerald-500" />
+                Snapshot
+              </span>
+              <span className="inline-flex items-center gap-1">
+                <span className="h-2.5 w-2.5 rounded-sm bg-red-600" />
+                Selecionado
+              </span>
+            </div>
+          </div>
+
+          <div className="relative h-9 w-full overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
+            {[0, 3, 6, 9, 12, 15, 18, 21].map((h) => (
+              <div
+                key={h}
+                style={{left: `${(h / 24) * 100}%`}}
+                className="pointer-events-none absolute top-0 bottom-0 border-l border-slate-200/80 dark:border-slate-800"
+              />
+            ))}
+            {timelineBlocks.map(({item, leftPct, widthPct, kind, timeLabel}) => {
+              const isSelected = selectedItem?.id === item.id;
+              const colorCls = isSelected
+                ? 'bg-red-600 z-10'
+                : kind === 'motion'
+                  ? 'bg-amber-500 hover:bg-amber-400'
+                  : kind === 'snapshot'
+                    ? 'bg-emerald-500 hover:bg-emerald-400'
+                    : 'bg-sky-500 hover:bg-sky-400';
+              return (
+                <button
+                  key={`tl-${item.id}`}
+                  type="button"
+                  onClick={() => setSelectedId(item.id)}
+                  title={`${item.cameraName} · ${timeLabel} · ${item.fileName}`}
+                  style={{left: `${leftPct}%`, width: `${widthPct}%`}}
+                  className={`absolute top-1.5 bottom-1.5 rounded-[2px] transition-colors ${colorCls}`}
+                />
+              );
+            })}
+          </div>
+
+          <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums">
+            <span>00h</span>
+            <span>03h</span>
+            <span>06h</span>
+            <span>09h</span>
+            <span>12h</span>
+            <span>15h</span>
+            <span>18h</span>
+            <span>21h</span>
+            <span>24h</span>
+          </div>
+        </section>
+      )}
+
       {/* Lista + Player / Cortador */}
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">
         {/* Lista */}
@@ -617,6 +725,30 @@ export function RecordingsModule({
                     {probe?.codec ? ` · ${probe.codec}` : ''}
                   </p>
                 </div>
+
+                {selectedItem.isVideo && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 px-3 py-2 dark:bg-slate-950">
+                    <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+                      Velocidade
+                    </span>
+                    <div className="flex items-center gap-1">
+                      {[0.5, 1, 2, 4, 8].map((rate) => (
+                        <button
+                          key={rate}
+                          type="button"
+                          onClick={() => setPlaybackSpeed(rate)}
+                          className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                            playbackSpeed === rate
+                              ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                              : 'text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          {rate}×
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {selectedItem.isVideo && (
                   <div className="space-y-3 border-t border-slate-100 pt-4 dark:border-slate-800">

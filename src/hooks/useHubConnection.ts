@@ -1,7 +1,11 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {
   CameraScanResult,
+  EmapCameraPin,
   HubState,
+  MosaicLayout,
+  PtzAction,
+  PtzPreset,
   RecordingProbeResponse,
   RecordingsListResponse,
   RoutineRule,
@@ -254,6 +258,96 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const batchRecordCameras = useCallback(
+    (recording: boolean) =>
+      sendRest('batch-record', '/api/cameras/batch-record', 'POST', {recording}),
+    [sendRest],
+  );
+
+  const switchCameraQuality = useCallback(
+    (id: string, profile: 'main' | 'sub') =>
+      sendRest(`quality-${id}`, `/api/cameras/${id}/quality`, 'POST', {profile}),
+    [sendRest],
+  );
+
+  const sendCameraPtz = useCallback(
+    async (
+      id: string,
+      payload: {action: PtzAction; speed?: number; presetId?: number; presetName?: string},
+    ): Promise<{ok?: boolean; error?: string; presets?: PtzPreset[]}> => {
+      const res = await fetch(buildHttpUrl(`/api/cameras/${id}/ptz`), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(payload),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        error?: string;
+        presets?: PtzPreset[];
+      };
+      if (!res.ok) {
+        return {ok: false, error: data.error ?? `HTTP ${res.status}`, presets: data.presets};
+      }
+      return data;
+    },
+    [buildHttpUrl],
+  );
+
+  const createMosaicPlan = useCallback(
+    (payload: {
+      name: string;
+      layout: MosaicLayout;
+      slots: Array<string | null>;
+      tourEnabled?: boolean;
+    }) => sendRest('new-mosaic', '/api/mosaics', 'POST', payload),
+    [sendRest],
+  );
+
+  const updateMosaicPlan = useCallback(
+    (
+      id: string,
+      payload: {
+        name?: string;
+        layout?: MosaicLayout;
+        slots?: Array<string | null>;
+        tourEnabled?: boolean;
+      },
+    ) => sendRest(`mosaic-${id}`, `/api/mosaics/${id}`, 'PATCH', payload),
+    [sendRest],
+  );
+
+  const deleteMosaicPlan = useCallback(
+    (id: string) => sendRest(`mosaic-${id}`, `/api/mosaics/${id}`, 'DELETE'),
+    [sendRest],
+  );
+
+  const createEmap = useCallback(
+    (name: string) => sendRest('new-emap', '/api/emaps', 'POST', {name}),
+    [sendRest],
+  );
+
+  const updateEmap = useCallback(
+    (id: string, payload: {name?: string; pins?: EmapCameraPin[]}) =>
+      sendRest(`emap-${id}`, `/api/emaps/${id}`, 'PATCH', payload),
+    [sendRest],
+  );
+
+  const deleteEmap = useCallback(
+    (id: string) => sendRest(`emap-${id}`, `/api/emaps/${id}`, 'DELETE'),
+    [sendRest],
+  );
+
+  const uploadEmapImage = useCallback(
+    (id: string, dataUrl: string) =>
+      sendRest(`emap-img-${id}`, `/api/emaps/${id}/image`, 'POST', {dataUrl}),
+    [sendRest],
+  );
+
+  const deleteEmapImage = useCallback(
+    (id: string) => sendRest(`emap-img-${id}`, `/api/emaps/${id}/image`, 'DELETE'),
+    [sendRest],
+  );
+
   const getSuggestedSubnet = useCallback(async (): Promise<string> => {
     const res = await fetch(buildHttpUrl('/api/cameras/subnet'));
     if (!res.ok) return '192.168.0';
@@ -467,6 +561,17 @@ export function useHubConnection(customBaseUrl: string) {
     getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,
+    batchRecordCameras,
+    switchCameraQuality,
+    sendCameraPtz,
+    createMosaicPlan,
+    updateMosaicPlan,
+    deleteMosaicPlan,
+    createEmap,
+    updateEmap,
+    deleteEmap,
+    uploadEmapImage,
+    deleteEmapImage,
     getSuggestedSubnet,
     scanCamerasOnLan,
     fetchStorageStatus,

@@ -52,11 +52,20 @@ export default function App() {
     sendMediaCommand,
     updateCameraConfig,
     captureCameraSnapshot,
-    getCameraLiveStreamUrl,
     getCameraLiveFrameUrl,
-    getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,
+    batchRecordCameras,
+    switchCameraQuality,
+    sendCameraPtz,
+    createMosaicPlan,
+    updateMosaicPlan,
+    deleteMosaicPlan,
+    createEmap,
+    updateEmap,
+    deleteEmap,
+    uploadEmapImage,
+    deleteEmapImage,
     getSuggestedSubnet,
     scanCamerasOnLan,
     fetchStorageStatus,
@@ -248,17 +257,29 @@ export default function App() {
               {activeSection === 'cameras' && (
                 <CamerasModule
                   cameras={state.cameras}
+                  mosaicPlans={state.mosaicPlans ?? []}
+                  emaps={state.emaps ?? []}
+                  eventLogs={state.logs}
                   busyIds={busyIds}
                   showAddModal={showAddCameraModal}
                   onOpenAddModal={() => setShowAddCameraModal(true)}
                   onCloseAddModal={() => setShowAddCameraModal(false)}
                   onUpdateConfig={updateCameraConfig}
                   onCaptureSnapshot={captureCameraSnapshot}
-                  onGetLiveStreamUrl={getCameraLiveStreamUrl}
                   onGetLiveFrameUrl={getCameraLiveFrameUrl}
-                  onGetStreamStatus={getCameraStreamStatus}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
+                  onBatchRecord={batchRecordCameras}
+                  onSwitchQuality={switchCameraQuality}
+                  onSendPtz={sendCameraPtz}
+                  onCreateMosaic={createMosaicPlan}
+                  onUpdateMosaic={updateMosaicPlan}
+                  onDeleteMosaic={deleteMosaicPlan}
+                  onCreateEmap={createEmap}
+                  onUpdateEmap={updateEmap}
+                  onDeleteEmap={deleteEmap}
+                  onUploadEmapImage={uploadEmapImage}
+                  onDeleteEmapImage={deleteEmapImage}
                   onGetSuggestedSubnet={getSuggestedSubnet}
                   onScanNetwork={scanCamerasOnLan}
                   onViewRecordings={(camId) => {
