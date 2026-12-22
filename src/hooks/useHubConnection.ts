@@ -270,6 +270,24 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const deleteMotionEvent = useCallback(
+    (id: string) => sendRest(`motion-del-${id}`, `/api/motion/events/${encodeURIComponent(id)}`, 'DELETE'),
+    [sendRest],
+  );
+
+  const clearMotionEvents = useCallback(
+    (cameraId?: string) => {
+      const qs = cameraId ? `?cameraId=${encodeURIComponent(cameraId)}` : '';
+      return sendRest('motion-clear', `/api/motion/events${qs}`, 'DELETE');
+    },
+    [sendRest],
+  );
+
+  const getMotionSnapshotUrl = useCallback(
+    (path: string) => buildHttpUrl(path),
+    [buildHttpUrl],
+  );
+
   const batchRecordCameras = useCallback(
     (recording: boolean) =>
       sendRest('batch-record', '/api/cameras/batch-record', 'POST', {recording}),
@@ -711,6 +729,9 @@ export function useHubConnection(customBaseUrl: string) {
     getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,
+    deleteMotionEvent,
+    clearMotionEvents,
+    getMotionSnapshotUrl,
     batchRecordCameras,
     switchCameraQuality,
     sendCameraPtz,

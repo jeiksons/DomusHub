@@ -23,6 +23,8 @@ import type {
   MediaDevice,
   MosaicLayout,
   MosaicPlan,
+  MotionEvent,
+  MotionSensitivity,
   PtzAction,
   RecordingItem,
   RecordingProbeResponse,
@@ -37,6 +39,8 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(__dirname, 'data');
 const EMAPS_DIR = path.join(DATA_DIR, 'emaps');
+const MOTION_SNAPSHOTS_DIR = path.join(DATA_DIR, 'motion-snapshots');
+const MOTION_EVENTS_FILE = path.join(DATA_DIR, 'motion_events.json');
 const STREAMS_DIR = path.resolve(__dirname, 'streams');
 const DEFAULT_RECORDINGS_DIR = path.resolve(__dirname, 'recordings');
 const STATE_FILE = path.join(DATA_DIR, 'hub_state.json');
@@ -1092,12 +1096,16 @@ function getCameraHealthSnapshot(cam: CameraDevice): {
 
 function sanitizeCameraForClient(cam: CameraDevice): CameraDevice {
   const health = getCameraHealthSnapshot(cam);
+  const lastEv = motionEvents.find((ev) => ev.cameraId === cam.id);
   return {
     ...cam,
     online: health.online,
     recordingHealth: health.recordingHealth,
     lastRecordedAt: health.lastRecordedAt,
     recordingError: health.recordingError,
+    motionSensitivity: normalizeMotionSensitivity(cam.motionSensitivity),
+    lastMotionAt: lastEv?.timestamp ?? cam.lastMotionAt ?? null,
+    motionDetectorActive: motionDetectors.has(cam.id),
     rtspUrl: maskRtspUrl(cam.rtspUrl),
     hasCredentials: isConfiguredRtspUrl(cam.rtspUrl),
   };
@@ -1107,6 +1115,7 @@ function sanitizeStateForClient(state: HubState): HubState {
   return {
     ...state,
     cameras: state.cameras.map(sanitizeCameraForClient),
+    motionEvents: motionEvents.slice(0, 120),
     logs: state.logs.map((entry) => ({
       ...entry,
       message: maskRtspSecrets(entry.message),
@@ -1517,6 +1526,365 @@ function runRecorderWatchdog(): void {
   }
   if (healthChanged) {
     broadcastStateUpdate();
+  }
+}
+
+// Motor leve de detecção de movimento (FFmpeg 64x36 grayscale @ 2fps — baixo uso de CPU)
+const MOTION_WIDTH = 64;
+const MOTION_HEIGHT = 36;
+const MOTION_FRAME_BYTES = MOTION_WIDTH * MOTION_HEIGHT;
+const MOTION_MAX_EVENTS = 300;
+const MOTION_COOLDOWN_MS = 15000;
+const MOTION_PIXEL_DIFF_THRESHOLD = 24;
+const MOTION_MIN_SCORE_BY_SENS: Record<MotionSensitivity, number> = {
+  low: 6.5,
+  medium: 3.5,
+  high: 1.8,
+};
+const MOTION_EVENT_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+
+interface MotionDetectorEntry {
+  proc: ChildProcess;
+  rtspUrl: string;
+  sensitivity: MotionSensitivity;
+  transport: 'tcp' | 'udp';
+  retries: number;
+  restartTimer: NodeJS.Timeout | null;
+}
+
+const motionDetectors = new Map<string, MotionDetectorEntry>();
+const motionRestartTimers = new Map<string, NodeJS.Timeout>();
+const motionLastTriggerAt = new Map<string, number>();
+
+function normalizeMotionSensitivity(val: unknown): MotionSensitivity {
+  if (val === 'low' || val === 'medium' || val === 'high') return val;
+  return 'medium';
+}
+
+function ensureMotionDir(): void {
+  if (!fs.existsSync(MOTION_SNAPSHOTS_DIR)) {
+    fs.mkdirSync(MOTION_SNAPSHOTS_DIR, {recursive: true});
+  }
+}
+
+function loadMotionEvents(): MotionEvent[] {
+  try {
+    ensureMotionDir();
+    if (!fs.existsSync(MOTION_EVENTS_FILE)) return [];
+    const parsed = JSON.parse(fs.readFileSync(MOTION_EVENTS_FILE, 'utf-8')) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((e): e is MotionEvent => Boolean(e && typeof e === 'object' && typeof (e as MotionEvent).id === 'string'))
+      .slice(0, MOTION_MAX_EVENTS);
+  } catch {
+    return [];
+  }
+}
+
+let motionEvents: MotionEvent[] = loadMotionEvents();
+
+function saveMotionEvents(): void {
+  try {
+    ensureMotionDir();
+    fs.writeFileSync(MOTION_EVENTS_FILE, JSON.stringify(motionEvents, null, 2), 'utf-8');
+  } catch {
+    // ignore disk error
+  }
+}
+
+function resolveMotionSnapshotPath(eventId: string): string | null {
+  if (!MOTION_EVENT_ID_RE.test(eventId)) return null;
+  const resolved = path.resolve(MOTION_SNAPSHOTS_DIR, `${eventId}.jpg`);
+  if (!resolved.startsWith(MOTION_SNAPSHOTS_DIR + path.sep)) return null;
+  return resolved;
+}
+
+function deleteMotionSnapshotFile(eventId: string): void {
+  const filePath = resolveMotionSnapshotPath(eventId);
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore
+  }
+}
+
+function clearMotionTimer(camId: string): void {
+  const t = motionRestartTimers.get(camId);
+  if (t) {
+    clearTimeout(t);
+    motionRestartTimers.delete(camId);
+  }
+}
+
+function stopCameraMotionDetector(camId: string): void {
+  clearMotionTimer(camId);
+  const entry = motionDetectors.get(camId);
+  if (!entry) return;
+  motionDetectors.delete(camId);
+  if (entry.restartTimer) clearTimeout(entry.restartTimer);
+  try {
+    entry.proc.kill('SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
+function stopAllMotionDetectors(): void {
+  for (const camId of new Set([...motionDetectors.keys(), ...motionRestartTimers.keys()])) {
+    stopCameraMotionDetector(camId);
+  }
+}
+
+function buildMotionRtspUrl(rawUrl: string): string {
+  // Em câmeras Intelbras/Dahua, usa o substream (subtype=1) para economizar banda e CPU na detecção
+  const normalized = normalizeRtspUrl(rawUrl);
+  if (/([?&]subtype=)0\b/i.test(normalized)) {
+    return normalized.replace(/([?&]subtype=)0\b/i, '$11');
+  }
+  return normalized;
+}
+
+function captureMotionSnapshotFile(cam: CameraDevice, eventId: string): Promise<string | null> {
+  const outPath = resolveMotionSnapshotPath(eventId);
+  if (!outPath) return Promise.resolve(null);
+  ensureMotionDir();
+
+  // Aproveita frame fresco da RAM se o stream ao vivo estiver aberto
+  const live = liveStreams.get(cam.id);
+  if (live && live.lastFrame && Date.now() - live.lastFrameAt < 5000) {
+    try {
+      fs.writeFileSync(outPath, live.lastFrame);
+      return Promise.resolve(`/api/motion/events/${eventId}/snapshot`);
+    } catch {
+      // fall back to ffmpeg grab
+    }
+  }
+
+  return new Promise((resolve) => {
+    const rtspUrl = buildMotionRtspUrl(cam.rtspUrl);
+    const transport = preferredTransport.get(cam.id) ?? 'tcp';
+    execFile(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-y',
+        '-rtsp_transport',
+        transport,
+        '-timeout',
+        '8000000',
+        '-i',
+        rtspUrl,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=640:-2:flags=fast_bilinear',
+        '-q:v',
+        '6',
+        outPath,
+      ],
+      {timeout: 12000},
+      (err) => {
+        if (err || !fs.existsSync(outPath)) {
+          resolve(null);
+          return;
+        }
+        resolve(`/api/motion/events/${eventId}/snapshot`);
+      },
+    );
+  });
+}
+
+async function recordMotionEvent(cam: CameraDevice, intensity: number): Promise<void> {
+  const eventId = `mov_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  const sensitivity = normalizeMotionSensitivity(cam.motionSensitivity);
+  const roundedIntensity = Math.min(100, Math.max(0.1, Math.round(intensity * 10) / 10));
+  const snapshotUrl = await captureMotionSnapshotFile(cam, eventId);
+
+  const event: MotionEvent = {
+    id: eventId,
+    cameraId: cam.id,
+    cameraName: cam.name,
+    room: cam.room,
+    timestamp: nowIso(),
+    intensity: roundedIntensity,
+    sensitivity,
+    snapshotUrl,
+  };
+
+  motionEvents.unshift(event);
+  if (motionEvents.length > MOTION_MAX_EVENTS) {
+    const removed = motionEvents.splice(MOTION_MAX_EVENTS);
+    for (const old of removed) {
+      deleteMotionSnapshotFile(old.id);
+    }
+  }
+  saveMotionEvents();
+
+  const liveCam = hubState.cameras.find((c) => c.id === cam.id);
+  if (liveCam) {
+    liveCam.lastMotionAt = event.timestamp;
+  }
+
+  const sensLabel =
+    sensitivity === 'high' ? 'alta' : sensitivity === 'low' ? 'baixa' : 'média';
+  const log = appendLog(
+    'Câmeras',
+    'Movimento',
+    `Movimento detectado em ${cam.name}`,
+    `${cam.room} · intensidade ${roundedIntensity.toFixed(1)}% · sensibilidade ${sensLabel}`,
+  );
+  broadcastStateUpdate(log);
+}
+
+function syncCameraMotionDetector(cam: CameraDevice): void {
+  const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
+  const shouldRun =
+    Boolean(cam.motionDetection) && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
+
+  if (!shouldRun) {
+    stopCameraMotionDetector(cam.id);
+    return;
+  }
+
+  const sensitivity = normalizeMotionSensitivity(cam.motionSensitivity);
+  const existing = motionDetectors.get(cam.id);
+  if (existing && existing.rtspUrl === cam.rtspUrl && existing.sensitivity === sensitivity) {
+    return;
+  }
+  if (existing) {
+    stopCameraMotionDetector(cam.id);
+  }
+  clearMotionTimer(cam.id);
+
+  const detectUrl = buildMotionRtspUrl(cam.rtspUrl);
+  const transport = preferredTransport.get(cam.id) ?? 'tcp';
+  const proc = spawn(
+    'ffmpeg',
+    [
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-fflags',
+      '+genpts+discardcorrupt',
+      '-err_detect',
+      'ignore_err',
+      '-use_wallclock_as_timestamps',
+      '1',
+      '-rtsp_transport',
+      transport,
+      '-timeout',
+      '10000000',
+      '-i',
+      detectUrl,
+      '-an',
+      '-vf',
+      `fps=2,scale=${MOTION_WIDTH}:${MOTION_HEIGHT}:flags=fast_bilinear,format=gray`,
+      '-f',
+      'rawvideo',
+      'pipe:1',
+    ],
+    {stdio: ['ignore', 'pipe', 'pipe']},
+  );
+
+  const entry: MotionDetectorEntry = {
+    proc,
+    rtspUrl: cam.rtspUrl,
+    sensitivity,
+    transport,
+    retries: 0,
+    restartTimer: null,
+  };
+  motionDetectors.set(cam.id, entry);
+
+  let pending: Buffer = Buffer.alloc(0);
+  let prevFrame: Buffer | null = null;
+  let consecutiveHits = 0;
+  let gotFrame = false;
+
+  proc.stdout?.on('data', (chunk: Buffer) => {
+    pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+    while (pending.length >= MOTION_FRAME_BYTES) {
+      const frame = pending.subarray(0, MOTION_FRAME_BYTES);
+      pending = pending.subarray(MOTION_FRAME_BYTES);
+      gotFrame = true;
+
+      if (!prevFrame) {
+        prevFrame = Buffer.from(frame);
+        continue;
+      }
+
+      let changed = 0;
+      for (let i = 0; i < MOTION_FRAME_BYTES; i++) {
+        if (Math.abs(frame[i] - prevFrame[i]) > MOTION_PIXEL_DIFF_THRESHOLD) {
+          changed += 1;
+        }
+      }
+      prevFrame = Buffer.from(frame);
+
+      const scorePct = (changed / MOTION_FRAME_BYTES) * 100;
+      // Ignora troca brusca de imagem inteira (ex.: IR dia/noite ligando ou desligando)
+      if (scorePct > 78) {
+        consecutiveHits = 0;
+        continue;
+      }
+
+      const threshold = MOTION_MIN_SCORE_BY_SENS[sensitivity];
+      if (scorePct >= threshold) {
+        consecutiveHits += 1;
+        const lastAt = motionLastTriggerAt.get(cam.id) ?? 0;
+        const now = Date.now();
+        if (consecutiveHits >= 2 && now - lastAt >= MOTION_COOLDOWN_MS) {
+          motionLastTriggerAt.set(cam.id, now);
+          consecutiveHits = 0;
+          const latestCam = hubState.cameras.find((c) => c.id === cam.id);
+          if (latestCam && latestCam.motionDetection) {
+            void recordMotionEvent(latestCam, scorePct);
+          }
+        }
+      } else {
+        consecutiveHits = 0;
+      }
+    }
+  });
+
+  // Consome stderr para não bloquear o pipe do FFmpeg
+  proc.stderr?.on('data', () => {
+    // ignore
+  });
+
+  const handleExit = () => {
+    if (motionDetectors.get(cam.id) !== entry) return;
+    motionDetectors.delete(cam.id);
+    const latestCam = hubState.cameras.find((c) => c.id === cam.id);
+    if (!latestCam || !latestCam.motionDetection) return;
+    const delayMs = gotFrame ? 5000 : 12000;
+    const timer = setTimeout(() => {
+      motionRestartTimers.delete(cam.id);
+      const camNow = hubState.cameras.find((c) => c.id === cam.id);
+      if (camNow && camNow.motionDetection) {
+        syncCameraMotionDetector(camNow);
+      }
+    }, delayMs);
+    motionRestartTimers.set(cam.id, timer);
+  };
+
+  proc.on('exit', handleExit);
+  proc.on('error', handleExit);
+}
+
+function runMotionWatchdog(): void {
+  for (const cam of hubState.cameras) {
+    const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
+    const shouldRun =
+      Boolean(cam.motionDetection) && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
+    if (shouldRun && !motionDetectors.has(cam.id) && !motionRestartTimers.has(cam.id)) {
+      syncCameraMotionDetector(cam);
+    } else if (!shouldRun && motionDetectors.has(cam.id)) {
+      stopCameraMotionDetector(cam.id);
+    }
   }
 }
 
@@ -2920,6 +3288,9 @@ async function startServer(): Promise<void> {
       cam.streamMode = body.streamMode as CameraDevice['streamMode'];
     }
     if (typeof body.motionDetection === 'boolean') cam.motionDetection = body.motionDetection;
+    if (typeof body.motionSensitivity === 'string' && ['low', 'medium', 'high'].includes(body.motionSensitivity)) {
+      cam.motionSensitivity = body.motionSensitivity as MotionSensitivity;
+    }
     if (typeof body.recording === 'boolean') cam.recording = body.recording;
     if (typeof body.ptzEnabled === 'boolean') cam.ptzEnabled = body.ptzEnabled;
     if (typeof body.ptzPort === 'number' && Number.isFinite(body.ptzPort)) {
@@ -2943,6 +3314,7 @@ async function startServer(): Promise<void> {
       stopLiveStream(cam.id);
     }
     syncCameraRecorder(cam);
+    syncCameraMotionDetector(cam);
     broadcastStateUpdate(log);
     res.json(sanitizeCameraForClient(cam));
   });
@@ -3485,6 +3857,7 @@ async function startServer(): Promise<void> {
       resolution,
       fps: 24,
       motionDetection: Boolean(body.motionDetection),
+      motionSensitivity: normalizeMotionSensitivity(body.motionSensitivity),
       recording: Boolean(body.recording),
       online: true,
       imageUrl,
@@ -3501,6 +3874,7 @@ async function startServer(): Promise<void> {
 
     hubState.cameras.push(cam);
     syncCameraRecorder(cam);
+    syncCameraMotionDetector(cam);
     const log = appendLog('Câmeras', streamMode.toUpperCase(), `Nova câmera "${name}" cadastrada`, maskRtspUrl(rtspUrl));
     broadcastStateUpdate(log);
     res.status(201).json(sanitizeCameraForClient(cam));
@@ -4252,9 +4626,66 @@ async function startServer(): Promise<void> {
     preferredTransport.delete(removed.id);
     lastStreamErrors.delete(removed.id);
     stopCameraRecorder(removed.id);
+    stopCameraMotionDetector(removed.id);
     const log = appendLog('Câmeras', removed.streamMode.toUpperCase(), `Câmera "${removed.name}" removida`, removed.id);
     broadcastStateUpdate(log);
     res.json({deleted: removed.id});
+  });
+
+  // Motion detection events API
+  app.get('/api/motion/events', (req, res) => {
+    const camId = typeof req.query.cameraId === 'string' ? req.query.cameraId.trim() : '';
+    const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(300, Math.round(limitRaw))) : 120;
+    const list = camId ? motionEvents.filter((e) => e.cameraId === camId) : motionEvents;
+    res.json({
+      total: list.length,
+      events: list.slice(0, limit),
+    });
+  });
+
+  app.get('/api/motion/events/:id/snapshot', (req, res) => {
+    const filePath = resolveMotionSnapshotPath(req.params.id);
+    if (!filePath || !fs.existsSync(filePath)) {
+      res.status(404).json({error: 'Snapshot não encontrado'});
+      return;
+    }
+    res.setHeader('Content-Type', 'image/jpeg');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(filePath);
+  });
+
+  app.delete('/api/motion/events/:id', (req, res) => {
+    const idx = motionEvents.findIndex((e) => e.id === req.params.id);
+    if (idx === -1) {
+      res.status(404).json({error: 'Evento não encontrado'});
+      return;
+    }
+    const [removed] = motionEvents.splice(idx, 1);
+    deleteMotionSnapshotFile(removed.id);
+    saveMotionEvents();
+    broadcastStateUpdate();
+    res.json({deleted: removed.id});
+  });
+
+  app.delete('/api/motion/events', (req, res) => {
+    const camId = typeof req.query.cameraId === 'string' ? req.query.cameraId.trim() : '';
+    const removed = camId
+      ? motionEvents.filter((e) => e.cameraId === camId)
+      : [...motionEvents];
+    for (const ev of removed) {
+      deleteMotionSnapshotFile(ev.id);
+    }
+    motionEvents = camId ? motionEvents.filter((e) => e.cameraId !== camId) : [];
+    saveMotionEvents();
+    const log = appendLog(
+      'Câmeras',
+      'Movimento',
+      camId ? 'Histórico de movimento da câmera limpo' : 'Histórico de detecções de movimento limpo',
+      `${removed.length} evento(s) removido(s)`,
+    );
+    broadcastStateUpdate(log);
+    res.json({cleared: removed.length});
   });
 
   // Routines engine (APScheduler + rules.json)
@@ -4460,6 +4891,7 @@ async function startServer(): Promise<void> {
 
   setInterval(runSchedulerTick, 15000);
   setInterval(runRecorderWatchdog, 20000);
+  setInterval(runMotionWatchdog, 30000);
   setInterval(() => {
     if (hubState.storageConfig.autoCleanup) {
       enforceStorageQuotas('auto');
@@ -4469,16 +4901,19 @@ async function startServer(): Promise<void> {
   process.on('SIGINT', () => {
     stopAllLiveStreams();
     stopAllRecorders();
+    stopAllMotionDetectors();
     process.exit(0);
   });
   process.on('SIGTERM', () => {
     stopAllLiveStreams();
     stopAllRecorders();
+    stopAllMotionDetectors();
     process.exit(0);
   });
 
   for (const cam of hubState.cameras) {
     syncCameraRecorder(cam);
+    syncCameraMotionDetector(cam);
   }
 
   httpServer.listen(PORT, '0.0.0.0', () => {

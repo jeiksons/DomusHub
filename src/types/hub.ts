@@ -112,6 +112,18 @@ export interface EmapFloor {
 }
 
 export type CameraRecordingHealth = 'recording' | 'starting' | 'stalled' | 'paused' | 'error';
+export type MotionSensitivity = 'low' | 'medium' | 'high';
+
+export interface MotionEvent {
+  id: string;
+  cameraId: string;
+  cameraName: string;
+  room: string;
+  timestamp: string;
+  intensity: number;
+  sensitivity: MotionSensitivity;
+  snapshotUrl: string | null;
+}
 
 export interface CameraDevice {
   id: string;
@@ -123,6 +135,9 @@ export interface CameraDevice {
   resolution: string;
   fps: number;
   motionDetection: boolean;
+  motionSensitivity?: MotionSensitivity;
+  lastMotionAt?: string | null;
+  motionDetectorActive?: boolean;
   recording: boolean;
   online: boolean;
   imageUrl: string;
@@ -307,6 +322,7 @@ export interface HubState {
   cameras: CameraDevice[];
   mosaicPlans?: MosaicPlan[];
   emaps?: EmapFloor[];
+  motionEvents?: MotionEvent[];
   routines: RoutineRule[];
   logs: HubLogEntry[];
   storageConfig: StorageConfig;

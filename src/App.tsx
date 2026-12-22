@@ -57,6 +57,9 @@ export default function App() {
     getLiveWsUrl,
     addCameraDevice,
     deleteCameraDevice,
+    deleteMotionEvent,
+    clearMotionEvents,
+    getMotionSnapshotUrl,
     batchRecordCameras,
     switchCameraQuality,
     sendCameraPtz,
@@ -231,6 +234,11 @@ export default function App() {
                   onRunRoutine={runRoutine}
                   onToggleLight={(id, power) => sendLightingCommand(id, {power})}
                   onToggleClimate={(id, power) => sendClimateCommand(id, {power})}
+                  onGetMotionSnapshotUrl={getMotionSnapshotUrl}
+                  onOpenMotionEvents={() => {
+                    setCamerasTab('events');
+                    setActiveSection('cameras');
+                  }}
                 />
               )}
 
@@ -273,6 +281,7 @@ export default function App() {
                   cameras={state.cameras}
                   mosaicPlans={state.mosaicPlans ?? []}
                   emaps={state.emaps ?? []}
+                  motionEvents={state.motionEvents ?? []}
                   eventLogs={state.logs}
                   busyIds={busyIds}
                   activeTab={camerasTab}
@@ -286,6 +295,9 @@ export default function App() {
                   onGetLiveWsUrl={getLiveWsUrl}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
+                  onDeleteMotionEvent={deleteMotionEvent}
+                  onClearMotionEvents={clearMotionEvents}
+                  onGetMotionSnapshotUrl={getMotionSnapshotUrl}
                   onBatchRecord={batchRecordCameras}
                   onSwitchQuality={switchCameraQuality}
                   onSendPtz={sendCameraPtz}

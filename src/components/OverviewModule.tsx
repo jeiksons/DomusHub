@@ -1,4 +1,14 @@
-import {ArrowRight, Camera, Lightbulb, Play, Power, Thermometer, Tv, Workflow} from 'lucide-react';
+import {
+  ArrowRight,
+  Camera,
+  Lightbulb,
+  Play,
+  Power,
+  ShieldAlert,
+  Thermometer,
+  Tv,
+  Workflow,
+} from 'lucide-react';
 import type {HubState, NavSection} from '../types/hub';
 
 interface OverviewModuleProps {
@@ -7,6 +17,8 @@ interface OverviewModuleProps {
   onRunRoutine: (id: string) => void;
   onToggleLight: (id: string, power: boolean) => void;
   onToggleClimate: (id: string, power: boolean) => void;
+  onGetMotionSnapshotUrl?: (path: string) => string;
+  onOpenMotionEvents?: () => void;
 }
 
 export function OverviewModule({
@@ -15,7 +27,11 @@ export function OverviewModule({
   onRunRoutine,
   onToggleLight,
   onToggleClimate,
+  onGetMotionSnapshotUrl,
+  onOpenMotionEvents,
 }: OverviewModuleProps) {
+  const motionEvents = state.motionEvents ?? [];
+  const nowMs = Date.now();
   const activeLights = state.lighting.filter((d) => d.kind === 'light' && d.power).length;
   const totalLights = state.lighting.filter((d) => d.kind === 'light').length;
   const activeAc = state.climate.filter((d) => d.power).length;
@@ -195,6 +211,7 @@ export function OverviewModule({
                   <th className="px-6 py-2.5 font-medium">Câmera</th>
                   <th className="px-4 py-2.5 font-medium">Conexão</th>
                   <th className="px-4 py-2.5 font-medium">Gravação</th>
+                  <th className="px-4 py-2.5 font-medium">Movimento</th>
                   <th className="px-6 py-2.5 font-medium text-right">Último registro</th>
                 </tr>
               </thead>
@@ -203,6 +220,8 @@ export function OverviewModule({
                   const health =
                     cam.recordingHealth ??
                     (cam.recording ? (cam.online ? 'recording' : 'error') : 'paused');
+                  const lastMotionMs = cam.lastMotionAt ? new Date(cam.lastMotionAt).getTime() : 0;
+                  const recentMotion = lastMotionMs > 0 && nowMs - lastMotionMs < 30000;
 
                   const recBadgeClass =
                     health === 'recording'
@@ -261,6 +280,29 @@ export function OverviewModule({
                           </p>
                         )}
                       </td>
+                      <td className="px-4 py-3 whitespace-nowrap">
+                        {recentMotion ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2 py-0.5 text-[11px] font-medium text-white animate-pulse">
+                            <ShieldAlert className="h-3 w-3" />
+                            Movimento agora!
+                          </span>
+                        ) : cam.motionDetection ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                              Ativa
+                            </span>
+                            {cam.lastMotionAt && (
+                              <p className="font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                                últ. {new Date(cam.lastMotionAt).toLocaleTimeString('pt-BR')}
+                              </p>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                            Desativada
+                          </span>
+                        )}
+                      </td>
                       <td className="px-6 py-3 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap dark:text-slate-400">
                         {cam.lastRecordedAt
                           ? new Date(cam.lastRecordedAt).toLocaleTimeString('pt-BR')
@@ -271,6 +313,84 @@ export function OverviewModule({
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+      </section>
+
+      {/* Últimas Detecções de Movimento */}
+      <section
+        aria-label="Últimas Detecções de Movimento"
+        className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-6 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2.5">
+            <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Últimas Detecções de Movimento
+            </h2>
+            <span className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+              {motionEvents.length} registrada(s)
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => (onOpenMotionEvents ? onOpenMotionEvents() : onNavigate('cameras'))}
+            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+          >
+            Ver todas
+            <ArrowRight className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {motionEvents.length === 0 ? (
+          <p className="px-6 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+            Nenhuma detecção de movimento registrada ainda. Ative o botão{' '}
+            <strong>Movimento</strong> nas câmeras desejadas para monitorar automaticamente.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 gap-3 p-5 sm:grid-cols-2 lg:grid-cols-3">
+            {motionEvents.slice(0, 6).map((ev) => {
+              const snapSrc = ev.snapshotUrl
+                ? onGetMotionSnapshotUrl
+                  ? onGetMotionSnapshotUrl(ev.snapshotUrl)
+                  : ev.snapshotUrl
+                : null;
+              return (
+                <button
+                  key={ev.id}
+                  type="button"
+                  onClick={() =>
+                    onOpenMotionEvents ? onOpenMotionEvents() : onNavigate('cameras')
+                  }
+                  className="flex items-center gap-3 rounded-lg border border-slate-200 p-2.5 text-left transition-colors hover:bg-slate-50 dark:border-slate-800 dark:hover:bg-slate-800/50"
+                >
+                  <div className="h-14 w-20 shrink-0 overflow-hidden rounded-md bg-slate-100 dark:bg-slate-800">
+                    {snapSrc ? (
+                      <img
+                        src={snapSrc}
+                        alt={`Movimento em ${ev.cameraName}`}
+                        className="h-full w-full object-cover"
+                      />
+                    ) : (
+                      <div className="flex h-full w-full items-center justify-center text-slate-400">
+                        <ShieldAlert className="h-4 w-4" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      {ev.cameraName}
+                    </p>
+                    <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                      {ev.room} · {ev.intensity.toFixed(1)}%
+                    </p>
+                    <p className="mt-0.5 font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                      {new Date(ev.timestamp).toLocaleString('pt-BR')}
+                    </p>
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </section>
