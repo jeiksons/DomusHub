@@ -746,8 +746,12 @@ interface LiveStreamSession {
   transport: 'tcp' | 'udp';
   proc: ChildProcess;
   clients: Set<express.Response>;
+  frameWaiters: Set<(frame: Buffer | null) => void>;
   lastFrame: Buffer | null;
   idleTimer: NodeJS.Timeout | null;
+  watchdogTimer: NodeJS.Timeout | null;
+  startedAt: number;
+  lastPolledAt: number;
   frameCount: number;
   lastFrameAt: number;
   lastError: string | null;
@@ -765,6 +769,18 @@ function stopLiveStream(camId: string): void {
     clearTimeout(session.idleTimer);
     session.idleTimer = null;
   }
+  if (session.watchdogTimer) {
+    clearInterval(session.watchdogTimer);
+    session.watchdogTimer = null;
+  }
+  for (const resolve of session.frameWaiters) {
+    try {
+      resolve(null);
+    } catch {
+      // ignore
+    }
+  }
+  session.frameWaiters.clear();
   for (const client of session.clients) {
     try {
       if (!client.writableEnded && !client.destroyed) client.end();
@@ -845,20 +861,48 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     {stdio: ['ignore', 'pipe', 'pipe']},
   );
 
+  const now = Date.now();
   const session: LiveStreamSession = {
     cameraId: cam.id,
     rtspUrl: cam.rtspUrl,
     transport,
     proc,
     clients: new Set(),
+    frameWaiters: new Set(),
     lastFrame: null,
     idleTimer: null,
+    watchdogTimer: null,
+    startedAt: now,
+    lastPolledAt: now,
     frameCount: 0,
     lastFrameAt: 0,
     lastError: null,
   };
   liveStreams.set(cam.id, session);
   lastStreamErrors.delete(cam.id);
+
+  // Watchdog: encerra se ficar sem espectadores por 12s ou se travar sem quadros por 12-15s
+  session.watchdogTimer = setInterval(() => {
+    if (liveStreams.get(cam.id) !== session) return;
+    const t = Date.now();
+    const hasViewers = session.clients.size > 0 || t - session.lastPolledAt < 12000;
+    if (!hasViewers) {
+      stopLiveStream(cam.id);
+      return;
+    }
+    const stalledInitial = session.frameCount === 0 && t - session.startedAt > 12000;
+    const stalledActive = session.frameCount > 0 && t - session.lastFrameAt > 15000;
+    if (stalledInitial || stalledActive) {
+      const nextTransport: 'tcp' | 'udp' = session.transport === 'tcp' ? 'udp' : 'tcp';
+      preferredTransport.set(cam.id, nextTransport);
+      const msg = stalledInitial
+        ? `Timeout sem receber vídeo via RTSP ${session.transport.toUpperCase()} — alternando para ${nextTransport.toUpperCase()}`
+        : `Fluxo travado há mais de 15s — reconectando via ${nextTransport.toUpperCase()}`;
+      session.lastError = msg;
+      lastStreamErrors.set(cam.id, msg);
+      stopLiveStream(cam.id);
+    }
+  }, 3000);
 
   let stderrBuffer = '';
   proc.stderr?.on('data', (chunk: Buffer) => {
@@ -902,6 +946,13 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       session.lastError = null;
       lastStreamErrors.delete(cam.id);
 
+      if (session.frameWaiters.size > 0) {
+        for (const resolve of Array.from(session.frameWaiters)) {
+          session.frameWaiters.delete(resolve);
+          resolve(frame);
+        }
+      }
+
       for (const client of Array.from(session.clients)) {
         if (!writeMjpegFrame(client, frame)) {
           session.clients.delete(client);
@@ -917,6 +968,10 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
     }
+    if (session.watchdogTimer) {
+      clearInterval(session.watchdogTimer);
+      session.watchdogTimer = null;
+    }
 
     // Se a câmera rejeitou RTSP TCP (erro 461 / Unsupported transport), alterna automaticamente para UDP
     if (
@@ -929,9 +984,18 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     }
 
     if (session.frameCount === 0 && session.lastError) {
-      console.warn(`[live.mjpeg] ${cam.name} (${cam.id}) falhou [${session.transport}]: ${session.lastError}`);
+      console.warn(`[live] ${cam.name} (${cam.id}) falhou [${session.transport}]: ${session.lastError}`);
       appendLog('Câmeras', `RTSP ${session.transport.toUpperCase()}`, `Falha ao abrir vídeo ao vivo de ${cam.name}`, session.lastError);
     }
+
+    for (const resolve of session.frameWaiters) {
+      try {
+        resolve(null);
+      } catch {
+        // ignore
+      }
+    }
+    session.frameWaiters.clear();
 
     for (const client of session.clients) {
       try {
@@ -950,6 +1014,22 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     cleanup();
   });
   return session;
+}
+
+function waitForFirstFrame(session: LiveStreamSession, timeoutMs = 6000): Promise<Buffer | null> {
+  if (session.lastFrame) return Promise.resolve(session.lastFrame);
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (frame: Buffer | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      session.frameWaiters.delete(finish);
+      resolve(frame);
+    };
+    const timer = setTimeout(() => finish(session.lastFrame), timeoutMs);
+    session.frameWaiters.add(finish);
+  });
 }
 
 function scheduleLiveStreamIdleStop(camId: string): void {
@@ -1962,6 +2042,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    res.socket?.setNoDelay(true);
     res.writeHead(200, {
       'Content-Type': `multipart/x-mixed-replace; boundary=${MJPEG_BOUNDARY}`,
       'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
@@ -1973,6 +2054,7 @@ async function startServer(): Promise<void> {
     res.flushHeaders();
 
     const session = getOrStartLiveStream(cam);
+    session.lastPolledAt = Date.now();
     session.clients.add(res);
     if (session.lastFrame) {
       writeMjpegFrame(res, session.lastFrame);
@@ -2009,36 +2091,36 @@ async function startServer(): Promise<void> {
     });
   });
 
-  // Frame JPEG atualizado sob demanda (para modo Snapshots com atualização contínua sem gravar log)
+  // Frame JPEG ao vivo servido direto da RAM (compartilha o mesmo FFmpeg do stream, sem buffering)
   app.get('/api/cameras/:id/live.jpg', async (req, res) => {
     const cam = hubState.cameras.find((c) => c.id === req.params.id);
     if (!cam) {
       res.status(404).json({error: 'Câmera não encontrada'});
       return;
     }
-    const existing = liveStreams.get(cam.id);
-    if (existing?.lastFrame && Date.now() - existing.lastFrameAt < 5000) {
-      res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'no-store');
-      res.end(existing.lastFrame);
-      return;
-    }
-    if (!isValidRtspUrl(cam.rtspUrl) || cam.rtspUrl.includes('****')) {
+    if (!isConfiguredRtspUrl(cam.rtspUrl)) {
       res.status(422).json({error: 'URL RTSP não configurada'});
       return;
     }
-    try {
-      await captureRtspSnapshot(cam.id, cam.rtspUrl);
-      const safeId = cam.id.replace(/[^a-zA-Z0-9_-]/g, '');
-      const filePath = path.join(STREAMS_DIR, `${safeId}_snapshot.jpg`);
+    const session = getOrStartLiveStream(cam);
+    session.lastPolledAt = Date.now();
+
+    const frame = session.lastFrame ?? (await waitForFirstFrame(session, 6000));
+    if (frame) {
       res.setHeader('Content-Type', 'image/jpeg');
-      res.setHeader('Cache-Control', 'no-store');
-      res.sendFile(filePath);
-    } catch (err) {
-      res.status(502).json({
-        error: err instanceof Error ? err.message : 'Falha ao capturar frame RTSP',
-      });
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('X-Frame-Count', String(session.frameCount));
+      res.setHeader('X-Stream-Transport', session.transport);
+      res.end(frame);
+      return;
     }
+
+    const reason =
+      session.lastError ?? lastStreamErrors.get(cam.id) ?? 'Aguardando primeiro quadro da câmera RTSP...';
+    res.status(502).json({
+      error: maskRtspSecrets(reason),
+      transport: session.transport,
+    });
   });
 
   app.get('/api/cameras/subnet', (_req, res) => {

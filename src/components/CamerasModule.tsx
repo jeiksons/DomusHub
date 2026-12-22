@@ -13,7 +13,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import {useEffect, useState} from 'react';
+import {useEffect, useRef, useState} from 'react';
 import type {CameraDevice, CameraScanResult, StreamMode} from '../types/hub';
 
 interface CamerasModuleProps {
@@ -114,12 +114,14 @@ export function CamerasModule({
   const [clockText, setClockText] = useState<string>(() =>
     new Date().toLocaleTimeString('pt-BR'),
   );
-  const [snapshotTick, setSnapshotTick] = useState<number>(() => Date.now());
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [liveRetryKeys, setLiveRetryKeys] = useState<Record<string, number>>({});
-  const [liveLoaded, setLiveLoaded] = useState<Record<string, boolean>>({});
-  const [liveFailed, setLiveFailed] = useState<Record<string, boolean>>({});
+  const [liveBlobUrls, setLiveBlobUrls] = useState<Record<string, string>>({});
+  const [liveMeta, setLiveMeta] = useState<
+    Record<string, {frameCount: number; transport: string; active: boolean}>
+  >({});
   const [streamErrors, setStreamErrors] = useState<Record<string, string | null>>({});
+  const blobUrlsRef = useRef<Record<string, string>>({});
   const [fullscreenCamId, setFullscreenCamId] = useState<string | null>(null);
   const [editingRtspId, setEditingRtspId] = useState<string | null>(null);
   const [rtspDraft, setRtspDraft] = useState<string>('');
@@ -148,101 +150,119 @@ export function CamerasModule({
     return () => window.clearInterval(timer);
   }, []);
 
-  // Auto-refresh para câmeras em modo Snapshots (a cada 3 segundos)
+  // Limpa Blob URLs ao desmontar
   useEffect(() => {
-    const hasRealSnapshotCam = cameras.some(
-      (c) => c.streamMode === 'snapshot' && isRealRtspCamera(c),
-    );
-    if (!hasRealSnapshotCam) return;
-    const timer = window.setInterval(() => {
-      setSnapshotTick(Date.now());
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [cameras]);
-
-  // Tenta reconectar automaticamente fluxos ao vivo que caíram (4s)
-  useEffect(() => {
-    const failedIds = Object.entries(liveFailed)
-      .filter(([, failed]) => failed)
-      .map(([id]) => id);
-    if (failedIds.length === 0) return;
-
-    const timer = window.setTimeout(() => {
-      setLiveFailed((prev) => {
-        const next = {...prev};
-        for (const id of failedIds) delete next[id];
-        return next;
-      });
-      setLiveRetryKeys((prev) => {
-        const next = {...prev};
-        for (const id of failedIds) next[id] = (next[id] ?? 0) + 1;
-        return next;
-      });
-    }, 4000);
-
-    return () => window.clearTimeout(timer);
-  }, [liveFailed]);
-
-  // Consulta o status real do FFmpeg para exibir AO VIVO confiável ou o erro exato da câmera
-  useEffect(() => {
-    if (!onGetStreamStatus) return;
-    const liveCams = cameras.filter(
-      (c) => c.streamMode !== 'snapshot' && isRealRtspCamera(c),
-    );
-    if (liveCams.length === 0) return;
-
-    let cancelled = false;
-    const poll = async () => {
-      for (const cam of liveCams) {
-        const st = await onGetStreamStatus(cam.id);
-        if (cancelled || !st) continue;
-        if (st.hasFrame && st.frameCount > 0) {
-          setLiveLoaded((prev) => (prev[cam.id] ? prev : {...prev, [cam.id]: true}));
-          setStreamErrors((prev) => (prev[cam.id] === null ? prev : {...prev, [cam.id]: null}));
-        } else if (st.lastError) {
-          setLiveLoaded((prev) => (prev[cam.id] ? {...prev, [cam.id]: false} : prev));
-          setStreamErrors((prev) => (prev[cam.id] === st.lastError ? prev : {...prev, [cam.id]: st.lastError}));
-        }
+    return () => {
+      for (const url of Object.values(blobUrlsRef.current)) {
+        URL.revokeObjectURL(url);
       }
+      blobUrlsRef.current = {};
     };
+  }, []);
 
-    poll();
-    const timer = window.setInterval(poll, 2500);
+  // Loop double-buffered ao vivo direto do buffer em RAM (/api/cameras/:id/live.jpg):
+  // evita travamento de multipart/x-mixed-replace em Chrome/Safari/antivírus/proxies.
+  const camerasSignature = cameras
+    .map((c) => `${c.id}:${c.streamMode}:${isRealRtspCamera(c) ? '1' : '0'}:${liveRetryKeys[c.id] ?? 0}`)
+    .join('|');
+
+  useEffect(() => {
+    const activeCams = cameras.filter((c) => isRealRtspCamera(c));
+    if (activeCams.length === 0) return;
+
+    const controllers: AbortController[] = [];
+    const timers: number[] = [];
+    let cancelled = false;
+
+    for (const cam of activeCams) {
+      const intervalMs = cam.streamMode === 'snapshot' ? 2500 : 140;
+      const controller = new AbortController();
+      controllers.push(controller);
+
+      const pump = async () => {
+        if (cancelled) return;
+        let nextDelay = intervalMs;
+        try {
+          const url = onGetLiveFrameUrl(cam.id, Date.now());
+          const res = await fetch(url, {cache: 'no-store', signal: controller.signal});
+          if (cancelled) return;
+
+          if (res.ok) {
+            const frameCount = Number(res.headers.get('X-Frame-Count') || '0');
+            const transport = (res.headers.get('X-Stream-Transport') || 'tcp').toUpperCase();
+            const blob = await res.blob();
+            if (cancelled) return;
+
+            const nextObjectUrl = URL.createObjectURL(blob);
+            const prevObjectUrl = blobUrlsRef.current[cam.id];
+            blobUrlsRef.current[cam.id] = nextObjectUrl;
+            setLiveBlobUrls((prev) => ({...prev, [cam.id]: nextObjectUrl}));
+            if (prevObjectUrl) {
+              URL.revokeObjectURL(prevObjectUrl);
+            }
+            setLiveMeta((prev) => ({
+              ...prev,
+              [cam.id]: {frameCount, transport, active: true},
+            }));
+            setStreamErrors((prev) => (prev[cam.id] ? {...prev, [cam.id]: null} : prev));
+          } else {
+            let errText = `HTTP ${res.status}`;
+            try {
+              const json = (await res.json()) as {error?: string};
+              if (json.error) errText = json.error;
+            } catch {
+              // ignore non-json
+            }
+            setLiveMeta((prev) => ({
+              ...prev,
+              [cam.id]: {
+                frameCount: prev[cam.id]?.frameCount ?? 0,
+                transport: prev[cam.id]?.transport ?? 'TCP',
+                active: false,
+              },
+            }));
+            setStreamErrors((prev) => (prev[cam.id] === errText ? prev : {...prev, [cam.id]: errText}));
+            nextDelay = 2500;
+          }
+        } catch (err) {
+          if (cancelled || controller.signal.aborted) return;
+          const msg = err instanceof Error ? err.message : 'Falha de conexão com a câmera';
+          setStreamErrors((prev) => (prev[cam.id] === msg ? prev : {...prev, [cam.id]: msg}));
+          nextDelay = 2500;
+        }
+
+        if (!cancelled) {
+          const t = window.setTimeout(pump, nextDelay);
+          timers.push(t);
+        }
+      };
+
+      pump();
+    }
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      for (const c of controllers) c.abort();
+      for (const t of timers) window.clearTimeout(t);
     };
-  }, [cameras, onGetStreamStatus]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [camerasSignature, onGetLiveFrameUrl]);
 
   const getFeedSrc = (cam: CameraDevice): {src: string; isLiveStream: boolean; isAutoSnapshot: boolean} => {
     const real = isRealRtspCamera(cam);
+    const liveUrl = liveBlobUrls[cam.id];
     if (real && cam.streamMode !== 'snapshot') {
-      if (liveFailed[cam.id]) {
-        return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
-      }
-      const key = liveRetryKeys[cam.id] ?? 1;
-      return {src: onGetLiveStreamUrl(cam.id, key), isLiveStream: true, isAutoSnapshot: false};
+      return {src: liveUrl || cam.imageUrl, isLiveStream: true, isAutoSnapshot: false};
     }
     if (real && cam.streamMode === 'snapshot') {
-      const snapSrc = onGetLiveFrameUrl(cam.id, snapshotTick);
-      return {
-        src: brokenImages[snapSrc] ? cam.imageUrl : snapSrc,
-        isLiveStream: false,
-        isAutoSnapshot: !brokenImages[snapSrc],
-      };
+      return {src: liveUrl || cam.imageUrl, isLiveStream: false, isAutoSnapshot: true};
     }
     return {src: cam.imageUrl, isLiveStream: false, isAutoSnapshot: false};
   };
 
   const handleManualRefresh = (cam: CameraDevice) => {
-    setLiveFailed((prev) => {
-      const next = {...prev};
-      delete next[cam.id];
-      return next;
-    });
     setStreamErrors((prev) => ({...prev, [cam.id]: null}));
     setLiveRetryKeys((prev) => ({...prev, [cam.id]: (prev[cam.id] ?? 0) + 1}));
-    setSnapshotTick(Date.now());
     onCaptureSnapshot(cam.id);
   };
 
@@ -364,7 +384,8 @@ export function CamerasModule({
             const feed = getFeedSrc(cam);
             const isBroken = Boolean(brokenImages[feed.src]);
             const isEditingRtsp = editingRtspId === cam.id;
-            const streamActive = feed.isLiveStream && Boolean(liveLoaded[cam.id]);
+            const meta = liveMeta[cam.id];
+            const streamActive = feed.isLiveStream && Boolean(meta?.active);
 
             return (
               <article
@@ -374,7 +395,6 @@ export function CamerasModule({
                 <div className="relative aspect-video w-full bg-slate-950 overflow-hidden">
                   {!isBroken ? (
                     <img
-                      key={feed.isLiveStream ? `${cam.id}-${liveRetryKeys[cam.id] ?? 1}` : cam.id}
                       src={feed.src}
                       alt={`Transmissão da câmera ${cam.name}`}
                       referrerPolicy="no-referrer"
@@ -385,15 +405,9 @@ export function CamerasModule({
                           delete next[feed.src];
                           return next;
                         });
-                        if (feed.isLiveStream) {
-                          setLiveLoaded((prev) => ({...prev, [cam.id]: true}));
-                        }
                       }}
                       onError={() => {
-                        if (feed.isLiveStream) {
-                          setLiveLoaded((prev) => ({...prev, [cam.id]: false}));
-                          setLiveFailed((prev) => ({...prev, [cam.id]: true}));
-                        } else {
+                        if (!feed.src.startsWith('blob:')) {
                           setBrokenImages((prev) => ({...prev, [feed.src]: true}));
                         }
                       }}
@@ -409,14 +423,16 @@ export function CamerasModule({
                   <div className="pointer-events-none absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-black/45" />
 
                   <div className="absolute left-3 top-3 right-3 flex items-center justify-between gap-2 text-xs text-white">
-                    <span className="font-mono font-medium drop-shadow">
+                    <span className="font-mono font-medium drop-shadow tabular-nums">
                       {cam.name} ·{' '}
                       {feed.isLiveStream
                         ? streamActive
-                          ? 'AO VIVO'
+                          ? `AO VIVO · #${meta?.frameCount ?? 0} · ${meta?.transport ?? 'TCP'}`
                           : 'Conectando...'
                         : feed.isAutoSnapshot
-                          ? 'Auto 3s'
+                          ? meta?.active
+                            ? `Auto 2,5s · #${meta.frameCount}`
+                            : 'Conectando...'
                           : STREAM_LABELS[cam.streamMode]}
                     </span>
                     <span className="font-mono tabular-nums drop-shadow">{clockText}</span>
@@ -483,11 +499,7 @@ export function CamerasModule({
                               type="button"
                               onClick={() => {
                                 onUpdateConfig(cam.id, {rtspUrl: rtspDraft});
-                                setLiveFailed((prev) => {
-                                  const next = {...prev};
-                                  delete next[cam.id];
-                                  return next;
-                                });
+                                setStreamErrors((prev) => ({...prev, [cam.id]: null}));
                                 setLiveRetryKeys((prev) => ({
                                   ...prev,
                                   [cam.id]: (prev[cam.id] ?? 0) + 1,
