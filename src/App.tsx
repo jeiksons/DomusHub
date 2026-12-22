@@ -54,6 +54,7 @@ export default function App() {
     updateCameraConfig,
     captureCameraSnapshot,
     getCameraLiveFrameUrl,
+    getLiveWsUrl,
     addCameraDevice,
     deleteCameraDevice,
     batchRecordCameras,
@@ -282,6 +283,7 @@ export default function App() {
                   onUpdateConfig={updateCameraConfig}
                   onCaptureSnapshot={captureCameraSnapshot}
                   onGetLiveFrameUrl={getCameraLiveFrameUrl}
+                  onGetLiveWsUrl={getLiveWsUrl}
                   onAddCamera={addCameraDevice}
                   onDeleteCamera={deleteCameraDevice}
                   onBatchRecord={batchRecordCameras}

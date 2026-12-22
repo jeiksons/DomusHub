@@ -1462,11 +1462,64 @@ interface LiveStreamSession {
   lastPolledAt: number;
   frameCount: number;
   lastFrameAt: number;
+  lastEmitAt: number;
   lastError: string | null;
 }
 
 const liveStreams = new Map<string, LiveStreamSession>();
 const lastStreamErrors = new Map<string, string>();
+const wsLiveSubscriptions = new Map<WebSocket, Set<string>>();
+const LIVE_MIN_FRAME_INTERVAL_MS = 45;
+const WS_LIVE_MAX_BUFFERED_BYTES = 512 * 1024;
+
+function hasLiveWsSubscriber(camId: string): boolean {
+  for (const [ws, subs] of wsLiveSubscriptions) {
+    if (ws.readyState === WebSocket.OPEN && subs.has(camId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function encodeLiveFramePacket(camId: string, frameCount: number, jpeg: Buffer): Buffer {
+  const idBuf = Buffer.from(camId, 'utf-8');
+  const header = Buffer.allocUnsafe(1 + idBuf.length + 4);
+  header.writeUInt8(idBuf.length, 0);
+  idBuf.copy(header, 1);
+  header.writeUInt32BE(frameCount >>> 0, 1 + idBuf.length);
+  return Buffer.concat([header, jpeg]);
+}
+
+function broadcastLiveWsFrame(camId: string, frameCount: number, jpeg: Buffer): void {
+  let packet: Buffer | null = null;
+  for (const [ws, subs] of wsLiveSubscriptions) {
+    if (ws.readyState !== WebSocket.OPEN || !subs.has(camId)) continue;
+    // Drop intermediate frame if client socket is temporarily congested so video never falls behind
+    if (ws.bufferedAmount > WS_LIVE_MAX_BUFFERED_BYTES) continue;
+    if (!packet) packet = encodeLiveFramePacket(camId, frameCount, jpeg);
+    try {
+      ws.send(packet, {binary: true});
+    } catch {
+      // ignore send errors on closing socket
+    }
+  }
+}
+
+function broadcastLiveWsMeta(
+  camId: string,
+  meta: {transport: string; active: boolean; error: string | null},
+): void {
+  let payload: string | null = null;
+  for (const [ws, subs] of wsLiveSubscriptions) {
+    if (ws.readyState !== WebSocket.OPEN || !subs.has(camId)) continue;
+    if (!payload) payload = JSON.stringify({type: 'meta', cameraId: camId, ...meta});
+    try {
+      ws.send(payload);
+    } catch {
+      // ignore
+    }
+  }
+}
 const preferredTransport = new Map<string, 'tcp' | 'udp'>();
 
 function stopLiveStream(camId: string): void {
@@ -1537,8 +1590,7 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     stopLiveStream(cam.id);
   }
 
-  // 15 fps em largura 960px + low_delay/nobuffer para reprodução fluida e baixo uso de CPU
-  const fps = 15;
+  // Fluxo ao vivo com baixa latência, tolerância a jitter/pacotes fora de ordem e sem duplicar quadros
   const transport = preferredTransport.get(cam.id) ?? 'tcp';
   const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
   const proc = spawn(
@@ -1548,24 +1600,36 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       '-loglevel',
       'error',
       '-fflags',
-      'nobuffer',
+      '+nobuffer+genpts+discardcorrupt',
       '-flags',
       'low_delay',
+      '-err_detect',
+      'ignore_err',
+      '-use_wallclock_as_timestamps',
+      '1',
       '-rtsp_transport',
       transport,
+      '-timeout',
+      '10000000',
+      '-reorder_queue_size',
+      '1024',
+      '-max_delay',
+      '500000',
+      '-buffer_size',
+      '2097152',
       '-analyzeduration',
-      '1000000',
+      '1500000',
       '-probesize',
-      '1000000',
+      '2000000',
       '-threads',
       '2',
       '-i',
       normalizedUrl,
       '-an',
       '-vf',
-      `fps=${fps},scale=960:-2:flags=fast_bilinear,format=yuvj420p`,
+      'scale=960:-2:flags=fast_bilinear,format=yuvj420p',
       '-q:v',
-      '7',
+      '6',
       '-flush_packets',
       '1',
       '-f',
@@ -1592,6 +1656,7 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     lastPolledAt: now,
     frameCount: 0,
     lastFrameAt: 0,
+    lastEmitAt: 0,
     lastError: null,
   };
   liveStreams.set(cam.id, session);
@@ -1601,7 +1666,8 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
   session.watchdogTimer = setInterval(() => {
     if (liveStreams.get(cam.id) !== session) return;
     const t = Date.now();
-    const hasViewers = session.clients.size > 0 || t - session.lastPolledAt < 12000;
+    const hasViewers =
+      session.clients.size > 0 || hasLiveWsSubscriber(cam.id) || t - session.lastPolledAt < 12000;
     if (!hasViewers) {
       stopLiveStream(cam.id);
       return;
@@ -1609,13 +1675,20 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
     const stalledInitial = session.frameCount === 0 && t - session.startedAt > 12000;
     const stalledActive = session.frameCount > 0 && t - session.lastFrameAt > 15000;
     if (stalledInitial || stalledActive) {
-      const nextTransport: 'tcp' | 'udp' = session.transport === 'tcp' ? 'udp' : 'tcp';
+      // Só alterna TCP<->UDP quando nunca conseguiu abrir vídeo; se já estava fluindo em TCP,
+      // reconecta no mesmo transporte para não cair acidentalmente em UDP com perda de pacotes.
+      const nextTransport: 'tcp' | 'udp' = stalledInitial
+        ? session.transport === 'tcp'
+          ? 'udp'
+          : 'tcp'
+        : session.transport;
       preferredTransport.set(cam.id, nextTransport);
       const msg = stalledInitial
         ? `Timeout sem receber vídeo via RTSP ${session.transport.toUpperCase()} — alternando para ${nextTransport.toUpperCase()}`
         : `Fluxo travado há mais de 15s — reconectando via ${nextTransport.toUpperCase()}`;
       session.lastError = msg;
       lastStreamErrors.set(cam.id, msg);
+      broadcastLiveWsMeta(cam.id, {transport: nextTransport, active: false, error: msg});
       stopLiveStream(cam.id);
     }
   }, 3000);
@@ -1656,11 +1729,21 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
       }
       const frame = pending.subarray(0, end + 2);
       pending = pending.subarray(end + 2);
-      session.lastFrame = frame;
-      session.frameCount += 1;
-      session.lastFrameAt = Date.now();
+
+      const frameNow = Date.now();
+      session.lastFrameAt = frameNow;
       session.lastError = null;
       lastStreamErrors.delete(cam.id);
+
+      // Mantém ritmo suave até ~22fps sem duplicar quadros em câmeras de 10/12/15/20fps
+      if (session.frameCount > 0 && frameNow - session.lastEmitAt < LIVE_MIN_FRAME_INTERVAL_MS) {
+        session.lastFrame = frame;
+        continue;
+      }
+
+      session.lastEmitAt = frameNow;
+      session.lastFrame = frame;
+      session.frameCount += 1;
 
       if (session.frameWaiters.size > 0) {
         for (const resolve of Array.from(session.frameWaiters)) {
@@ -1668,6 +1751,8 @@ function getOrStartLiveStream(cam: CameraDevice): LiveStreamSession {
           resolve(frame);
         }
       }
+
+      broadcastLiveWsFrame(cam.id, session.frameCount, frame);
 
       for (const client of Array.from(session.clients)) {
         if (!writeMjpegFrame(client, frame)) {
@@ -1772,10 +1857,12 @@ function waitForNextFrame(
 
 function scheduleLiveStreamIdleStop(camId: string): void {
   const session = liveStreams.get(camId);
-  if (!session || session.clients.size > 0 || session.idleTimer) return;
+  if (!session || session.clients.size > 0 || hasLiveWsSubscriber(camId) || session.idleTimer) {
+    return;
+  }
   session.idleTimer = setTimeout(() => {
     const current = liveStreams.get(camId);
-    if (current && current.clients.size === 0) {
+    if (current && current.clients.size === 0 && !hasLiveWsSubscriber(camId)) {
       stopLiveStream(camId);
     }
   }, 10000);
@@ -4188,7 +4275,30 @@ async function startServer(): Promise<void> {
   }
 
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({server: httpServer, path: '/ws'});
+  const wss = new WebSocketServer({noServer: true});
+  const wssLive = new WebSocketServer({noServer: true, perMessageDeflate: false});
+
+  httpServer.on('upgrade', (request, socket, head) => {
+    let pathname = '/';
+    try {
+      pathname = new URL(request.url || '/', 'http://127.0.0.1').pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else if (pathname === '/ws/live') {
+      if ('setNoDelay' in socket && typeof socket.setNoDelay === 'function') {
+        socket.setNoDelay(true);
+      }
+      wssLive.handleUpgrade(request, socket, head, (ws) => {
+        wssLive.emit('connection', ws, request);
+      });
+    }
+  });
 
   wss.on('connection', (ws) => {
     wsClients.add(ws);
@@ -4216,6 +4326,59 @@ async function startServer(): Promise<void> {
     ws.on('close', () => {
       wsClients.delete(ws);
     });
+  });
+
+  wssLive.on('connection', (ws) => {
+    wsLiveSubscriptions.set(ws, new Set());
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString()) as {type?: string; cameraIds?: unknown; cameraId?: unknown};
+        if (msg.type === 'subscribe' && Array.isArray(msg.cameraIds)) {
+          const prevSubs = wsLiveSubscriptions.get(ws) ?? new Set<string>();
+          const nextSubs = new Set<string>();
+          const ids = msg.cameraIds.filter((id): id is string => typeof id === 'string').slice(0, 32);
+
+          for (const camId of ids) {
+            const cam = hubState.cameras.find((c) => c.id === camId);
+            if (!cam || !isConfiguredRtspUrl(cam.rtspUrl)) continue;
+            nextSubs.add(cam.id);
+            const session = getOrStartLiveStream(cam);
+            session.lastPolledAt = Date.now();
+            if (session.lastFrame && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < WS_LIVE_MAX_BUFFERED_BYTES) {
+              ws.send(encodeLiveFramePacket(cam.id, session.frameCount, session.lastFrame), {binary: true});
+            }
+          }
+
+          wsLiveSubscriptions.set(ws, nextSubs);
+          for (const oldId of prevSubs) {
+            if (!nextSubs.has(oldId)) {
+              scheduleLiveStreamIdleStop(oldId);
+            }
+          }
+        } else if (msg.type === 'restart' && typeof msg.cameraId === 'string') {
+          const cam = hubState.cameras.find((c) => c.id === msg.cameraId);
+          if (cam && isConfiguredRtspUrl(cam.rtspUrl)) {
+            stopLiveStream(cam.id);
+            getOrStartLiveStream(cam);
+          }
+        }
+      } catch {
+        // ignore malformed messages
+      }
+    });
+
+    const cleanupLiveWs = () => {
+      const subs = wsLiveSubscriptions.get(ws);
+      wsLiveSubscriptions.delete(ws);
+      if (subs) {
+        for (const camId of subs) {
+          scheduleLiveStreamIdleStop(camId);
+        }
+      }
+    };
+    ws.on('close', cleanupLiveWs);
+    ws.on('error', cleanupLiveWs);
   });
 
   setInterval(runSchedulerTick, 15000);

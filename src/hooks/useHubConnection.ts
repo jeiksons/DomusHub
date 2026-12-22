@@ -47,6 +47,14 @@ export function useHubConnection(customBaseUrl: string) {
     return `${protocol}//${window.location.host}/ws`;
   }, [normalizedHttpBase]);
 
+  const getLiveWsUrl = useCallback(() => {
+    if (normalizedHttpBase) {
+      return `${normalizedHttpBase.replace(/^http/, 'ws')}/ws/live`;
+    }
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    return `${protocol}//${window.location.host}/ws/live`;
+  }, [normalizedHttpBase]);
+
   const fetchState = useCallback(async () => {
     try {
       const res = await fetch(buildHttpUrl('/api/state'));
@@ -699,6 +707,7 @@ export function useHubConnection(customBaseUrl: string) {
     captureCameraSnapshot,
     getCameraLiveStreamUrl,
     getCameraLiveFrameUrl,
+    getLiveWsUrl,
     getCameraStreamStatus,
     addCameraDevice,
     deleteCameraDevice,

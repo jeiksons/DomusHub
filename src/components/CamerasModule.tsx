@@ -52,6 +52,7 @@ interface CamerasModuleProps {
   onUpdateConfig: (id: string, payload: Record<string, unknown>) => void;
   onCaptureSnapshot: (id: string) => void;
   onGetLiveFrameUrl: (id: string, timestamp: number, sinceFrame?: number) => string;
+  onGetLiveWsUrl?: () => string;
   onAddCamera: (payload: {
     name: string;
     room: string;
@@ -168,6 +169,7 @@ export function CamerasModule({
   onUpdateConfig,
   onCaptureSnapshot,
   onGetLiveFrameUrl,
+  onGetLiveWsUrl,
   onAddCamera,
   onDeleteCamera,
   onBatchRecord,
@@ -202,6 +204,7 @@ export function CamerasModule({
   );
   const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
   const [liveRetryKeys, setLiveRetryKeys] = useState<Record<string, number>>({});
+  const liveWsRef = useRef<WebSocket | null>(null);
   const [liveBlobUrls, setLiveBlobUrls] = useState<Record<string, string>>({});
   const [liveMeta, setLiveMeta] = useState<
     Record<string, {frameCount: number; transport: string; active: boolean}>
@@ -305,7 +308,9 @@ export function CamerasModule({
     };
   }, []);
 
-  // Loop double-buffered ao vivo direto do buffer em RAM (/api/cameras/:id/live.jpg)
+  // Streaming ao vivo multiplexado via WebSocket binário (/ws/live) — evita o limite de
+  // 6 conexões HTTP/1.1 do navegador (que causava engasgos e saltos em câmeras extras).
+  // Faz pré-decodificação da imagem e agrupa atualizações via requestAnimationFrame.
   const camerasSignature = cameras
     .map(
       (c) =>
@@ -317,97 +322,303 @@ export function CamerasModule({
     const activeCams = cameras.filter((c) => isRealRtspCamera(c));
     if (activeCams.length === 0) return;
 
+    const liveCams = activeCams.filter((c) => c.streamMode !== 'snapshot');
+    const snapshotCams = activeCams.filter((c) => c.streamMode === 'snapshot');
+    const liveIds = liveCams.map((c) => c.id);
+
     const controllers: AbortController[] = [];
     const timers: number[] = [];
     const lastCounts: Record<string, number> = {};
+    const lastMetaUpdateAt: Record<string, number> = {};
+    const pendingBlobs: Record<string, Blob> = {};
+    const decoding: Record<string, boolean> = {};
+    const pendingUiUrls: Record<string, string> = {};
+    let rafId: number | null = null;
+    let wsReconnectTimer: number | null = null;
+    let wsActive = false;
+    let fallbackRunning = false;
     let cancelled = false;
+    const textDecoder = new TextDecoder();
 
-    for (const cam of activeCams) {
-      const isSnapshot = cam.streamMode === 'snapshot';
-      const controller = new AbortController();
-      controllers.push(controller);
-
-      const pump = async () => {
-        if (cancelled) return;
-        let nextDelay = isSnapshot ? 2500 : 0;
-        try {
-          const prevCount = isSnapshot ? undefined : lastCounts[cam.id];
-          const url = onGetLiveFrameUrl(cam.id, Date.now(), prevCount);
-          const res = await fetch(url, {cache: 'no-store', signal: controller.signal});
-          if (cancelled) return;
-
-          if (res.ok) {
-            const frameCount = Number(res.headers.get('X-Frame-Count') || '0');
-            const transport = (res.headers.get('X-Stream-Transport') || 'tcp').toUpperCase();
-
-            // Evita re-decodificar o mesmo quadro caso o servidor atinja o timeout de espera
-            if (!isSnapshot && prevCount && frameCount === prevCount) {
-              nextDelay = 40;
-            } else {
-              const blob = await res.blob();
-              if (cancelled) return;
-
-              lastCounts[cam.id] = frameCount;
-              const nextObjectUrl = URL.createObjectURL(blob);
-              const prevObjectUrl = blobUrlsRef.current[cam.id];
-              blobUrlsRef.current[cam.id] = nextObjectUrl;
-              setLiveBlobUrls((prev) => ({...prev, [cam.id]: nextObjectUrl}));
-              if (prevObjectUrl) {
-                // Revoga apenas após o próximo quadro de pintura para troca sem piscadas ou engasgos
-                window.setTimeout(() => URL.revokeObjectURL(prevObjectUrl), 250);
-              }
-              setLiveMeta((prev) => ({
-                ...prev,
-                [cam.id]: {frameCount, transport, active: true},
-              }));
-              setStreamErrors((prev) => (prev[cam.id] ? {...prev, [cam.id]: null} : prev));
-            }
-          } else {
-            let errText = `HTTP ${res.status}`;
-            try {
-              const json = (await res.json()) as {error?: string};
-              if (json.error) errText = json.error;
-            } catch {
-              // ignore non-json
-            }
-            setLiveMeta((prev) => ({
-              ...prev,
-              [cam.id]: {
-                frameCount: prev[cam.id]?.frameCount ?? 0,
-                transport: prev[cam.id]?.transport ?? 'TCP',
-                active: false,
-              },
-            }));
-            setStreamErrors((prev) => (prev[cam.id] === errText ? prev : {...prev, [cam.id]: errText}));
-            nextDelay = 2000;
+    const flushPendingUrls = () => {
+      rafId = null;
+      if (cancelled) return;
+      const entries = Object.entries(pendingUiUrls);
+      if (entries.length === 0) return;
+      for (const [id] of entries) delete pendingUiUrls[id];
+      setLiveBlobUrls((prev) => {
+        const next = {...prev};
+        for (const [id, url] of entries) {
+          const oldUrl = blobUrlsRef.current[id];
+          blobUrlsRef.current[id] = url;
+          next[id] = url;
+          if (oldUrl && oldUrl !== url) {
+            window.setTimeout(() => URL.revokeObjectURL(oldUrl), 200);
           }
-        } catch (err) {
-          if (cancelled || controller.signal.aborted) return;
-          const msg = err instanceof Error ? err.message : 'Falha de conexão com a câmera';
-          setStreamErrors((prev) => (prev[cam.id] === msg ? prev : {...prev, [cam.id]: msg}));
-          nextDelay = 2000;
         }
+        return next;
+      });
+    };
 
-        if (!cancelled) {
-          if (nextDelay === 0) {
-            void pump();
-          } else {
-            const t = window.setTimeout(pump, nextDelay);
-            timers.push(t);
-          }
+    const scheduleFlush = (camId: string, url: string) => {
+      const superseded = pendingUiUrls[camId];
+      if (superseded && superseded !== url) {
+        URL.revokeObjectURL(superseded);
+      }
+      pendingUiUrls[camId] = url;
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushPendingUrls);
+      }
+    };
+
+    const pushMeta = (camId: string, frameCount: number, transport: string, active: boolean) => {
+      const now = Date.now();
+      const prevAt = lastMetaUpdateAt[camId] ?? 0;
+      if (active && now - prevAt < 1500 && frameCount > 1) return;
+      lastMetaUpdateAt[camId] = now;
+      setLiveMeta((prev) => {
+        const cur = prev[camId];
+        if (cur && cur.active === active && cur.transport === transport && now - prevAt < 1500) {
+          return prev;
+        }
+        return {...prev, [camId]: {frameCount, transport, active}};
+      });
+    };
+
+    const processNextBlob = (camId: string, frameCount: number, transport?: string) => {
+      if (decoding[camId] || cancelled) return;
+      const blob = pendingBlobs[camId];
+      if (!blob) return;
+      delete pendingBlobs[camId];
+      decoding[camId] = true;
+
+      const objectUrl = URL.createObjectURL(blob);
+      const finish = (ok: boolean) => {
+        decoding[camId] = false;
+        if (cancelled) {
+          URL.revokeObjectURL(objectUrl);
+          return;
+        }
+        if (ok) {
+          scheduleFlush(camId, objectUrl);
+          pushMeta(camId, frameCount, transport || 'TCP', true);
+          setStreamErrors((prev) => (prev[camId] ? {...prev, [camId]: null} : prev));
+        } else {
+          URL.revokeObjectURL(objectUrl);
+        }
+        if (pendingBlobs[camId]) {
+          processNextBlob(camId, lastCounts[camId] ?? frameCount, transport);
         }
       };
 
-      void pump();
+      const img = new Image();
+      img.src = objectUrl;
+      if (typeof img.decode === 'function') {
+        img
+          .decode()
+          .then(() => finish(true))
+          .catch(() => finish(false));
+      } else {
+        img.onload = () => finish(true);
+        img.onerror = () => finish(false);
+      }
+    };
+
+    const startHttpPump = (camList: CameraDevice[], onlyWhenWsDown: boolean) => {
+      for (const cam of camList) {
+        const isSnapshot = cam.streamMode === 'snapshot';
+        const controller = new AbortController();
+        controllers.push(controller);
+
+        const pump = async () => {
+          if (cancelled || (onlyWhenWsDown && wsActive)) return;
+          let nextDelay = isSnapshot ? 2500 : 0;
+          try {
+            const prevCount = isSnapshot ? undefined : lastCounts[cam.id];
+            const url = onGetLiveFrameUrl(cam.id, Date.now(), prevCount);
+            const res = await fetch(url, {cache: 'no-store', signal: controller.signal});
+            if (cancelled || (onlyWhenWsDown && wsActive)) return;
+
+            if (res.ok) {
+              const frameCount = Number(res.headers.get('X-Frame-Count') || '0');
+              const transport = (res.headers.get('X-Stream-Transport') || 'tcp').toUpperCase();
+
+              if (!isSnapshot && prevCount && frameCount === prevCount) {
+                nextDelay = 40;
+              } else {
+                const blob = await res.blob();
+                if (cancelled || (onlyWhenWsDown && wsActive)) return;
+                lastCounts[cam.id] = frameCount;
+                pendingBlobs[cam.id] = blob;
+                processNextBlob(cam.id, frameCount, transport);
+              }
+            } else {
+              let errText = `HTTP ${res.status}`;
+              try {
+                const json = (await res.json()) as {error?: string};
+                if (json.error) errText = json.error;
+              } catch {
+                // ignore non-json
+              }
+              pushMeta(cam.id, lastCounts[cam.id] ?? 0, 'TCP', false);
+              setStreamErrors((prev) =>
+                prev[cam.id] === errText ? prev : {...prev, [cam.id]: errText},
+              );
+              nextDelay = 2000;
+            }
+          } catch (err) {
+            if (cancelled || controller.signal.aborted || (onlyWhenWsDown && wsActive)) return;
+            const msg = err instanceof Error ? err.message : 'Falha de conexão com a câmera';
+            setStreamErrors((prev) => (prev[cam.id] === msg ? prev : {...prev, [cam.id]: msg}));
+            nextDelay = 2000;
+          }
+
+          if (!cancelled && !(onlyWhenWsDown && wsActive)) {
+            if (nextDelay === 0) {
+              void pump();
+            } else {
+              const t = window.setTimeout(pump, nextDelay);
+              timers.push(t);
+            }
+          }
+        };
+
+        void pump();
+      }
+    };
+
+    const startFallbackIfNeeded = () => {
+      if (cancelled || wsActive || fallbackRunning || liveCams.length === 0) return;
+      fallbackRunning = true;
+      startHttpPump(liveCams, true);
+    };
+
+    const resolveWsUrl = () => {
+      if (onGetLiveWsUrl) return onGetLiveWsUrl();
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${protocol}//${window.location.host}/ws/live`;
+    };
+
+    const connectLiveWs = () => {
+      if (cancelled || liveIds.length === 0) return;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(resolveWsUrl());
+      } catch {
+        startFallbackIfNeeded();
+        wsReconnectTimer = window.setTimeout(connectLiveWs, 3000);
+        return;
+      }
+      ws.binaryType = 'arraybuffer';
+      liveWsRef.current = ws;
+
+      const openTimeout = window.setTimeout(() => {
+        if (!wsActive && !cancelled) startFallbackIfNeeded();
+      }, 2000);
+      timers.push(openTimeout);
+
+      ws.onopen = () => {
+        if (cancelled) {
+          ws.close();
+          return;
+        }
+        window.clearTimeout(openTimeout);
+        wsActive = true;
+        fallbackRunning = false;
+        ws.send(JSON.stringify({type: 'subscribe', cameraIds: liveIds}));
+      };
+
+      ws.onmessage = (event) => {
+        if (cancelled) return;
+        if (typeof event.data === 'string') {
+          try {
+            const msg = JSON.parse(event.data) as {
+              type?: string;
+              cameraId?: string;
+              transport?: string;
+              active?: boolean;
+              error?: string | null;
+            };
+            if (msg.type === 'meta' && msg.cameraId) {
+              pushMeta(
+                msg.cameraId,
+                lastCounts[msg.cameraId] ?? 0,
+                (msg.transport || 'tcp').toUpperCase(),
+                Boolean(msg.active),
+              );
+              if (msg.error) {
+                const errStr = msg.error;
+                const targetId = msg.cameraId;
+                setStreamErrors((prev) =>
+                  prev[targetId] === errStr ? prev : {...prev, [targetId]: errStr},
+                );
+              }
+            }
+          } catch {
+            // ignore malformed meta
+          }
+          return;
+        }
+
+        const buf = event.data as ArrayBuffer;
+        if (!(buf instanceof ArrayBuffer) || buf.byteLength < 6) return;
+        const view = new DataView(buf);
+        const idLen = view.getUint8(0);
+        if (buf.byteLength < 1 + idLen + 4 + 2) return;
+        const camId = textDecoder.decode(new Uint8Array(buf, 1, idLen));
+        const frameCount = view.getUint32(1 + idLen, false);
+        const jpegSlice = new Uint8Array(buf, 1 + idLen + 4);
+        lastCounts[camId] = frameCount;
+        pendingBlobs[camId] = new Blob([jpegSlice], {type: 'image/jpeg'});
+        processNextBlob(camId, frameCount);
+      };
+
+      const onDrop = () => {
+        window.clearTimeout(openTimeout);
+        if (liveWsRef.current === ws) liveWsRef.current = null;
+        wsActive = false;
+        if (!cancelled) {
+          startFallbackIfNeeded();
+          wsReconnectTimer = window.setTimeout(connectLiveWs, 2500);
+        }
+      };
+
+      ws.onerror = () => {
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = onDrop;
+    };
+
+    if (liveCams.length > 0) {
+      connectLiveWs();
+    }
+    if (snapshotCams.length > 0) {
+      startHttpPump(snapshotCams, false);
     }
 
     return () => {
       cancelled = true;
+      wsActive = false;
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      if (wsReconnectTimer !== null) window.clearTimeout(wsReconnectTimer);
       for (const c of controllers) c.abort();
       for (const t of timers) window.clearTimeout(t);
+      for (const url of Object.values(pendingUiUrls)) URL.revokeObjectURL(url);
+      if (liveWsRef.current) {
+        try {
+          liveWsRef.current.close();
+        } catch {
+          // ignore
+        }
+        liveWsRef.current = null;
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [camerasSignature, onGetLiveFrameUrl]);
+  }, [camerasSignature, onGetLiveFrameUrl, onGetLiveWsUrl]);
 
   // Função Tour (alternância automática entre páginas de câmeras ou planos salvos)
   useEffect(() => {
@@ -484,6 +695,9 @@ export function CamerasModule({
   const handleManualRefresh = (cam: CameraDevice) => {
     setStreamErrors((prev) => ({...prev, [cam.id]: null}));
     setLiveRetryKeys((prev) => ({...prev, [cam.id]: (prev[cam.id] ?? 0) + 1}));
+    if (liveWsRef.current?.readyState === WebSocket.OPEN) {
+      liveWsRef.current.send(JSON.stringify({type: 'restart', cameraId: cam.id}));
+    }
     onCaptureSnapshot(cam.id);
   };
 
