@@ -13,6 +13,7 @@ import {
   Maximize2,
   Minimize2,
   Pause,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
@@ -256,6 +257,9 @@ export function CamerasModule({
   // RTSP edit / Scan / Create state
   const [editingRtspId, setEditingRtspId] = useState<string | null>(null);
   const [rtspDraft, setRtspDraft] = useState<string>('');
+  const [editingMetaId, setEditingMetaId] = useState<string | null>(null);
+  const [editNameDraft, setEditNameDraft] = useState<string>('');
+  const [editRoomDraft, setEditRoomDraft] = useState<string>('');
   const [showScanModal, setShowScanModal] = useState(false);
   const [subnetInput, setSubnetInput] = useState('192.168.0');
   const [scanning, setScanning] = useState(false);
@@ -1427,14 +1431,97 @@ export function CamerasModule({
 
                     <div className="flex flex-1 flex-col justify-between p-5 space-y-4">
                       <div>
-                        <div className="flex items-center justify-between gap-2">
-                          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                            {cam.name}
-                          </h2>
-                          <span className="text-xs text-slate-500 dark:text-slate-400">
-                            {cam.room}
-                          </span>
-                        </div>
+                        {editingMetaId === cam.id ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const nextName = editNameDraft.trim();
+                              const nextRoom = editRoomDraft.trim();
+                              if (!nextName) return;
+                              onUpdateConfig(cam.id, {
+                                name: nextName,
+                                ...(nextRoom ? {room: nextRoom} : {}),
+                              });
+                              setEditingMetaId(null);
+                            }}
+                            className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-700 dark:bg-slate-950"
+                          >
+                            <div>
+                              <label className="block text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                                Nome da câmera
+                              </label>
+                              <input
+                                type="text"
+                                required
+                                autoFocus
+                                maxLength={80}
+                                value={editNameDraft}
+                                onChange={(e) => setEditNameDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setEditingMetaId(null);
+                                }}
+                                placeholder="Ex.: Portão Social"
+                                className="mt-0.5 w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-medium text-slate-600 dark:text-slate-400">
+                                Ambiente / Local
+                              </label>
+                              <input
+                                type="text"
+                                maxLength={60}
+                                value={editRoomDraft}
+                                onChange={(e) => setEditRoomDraft(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Escape') setEditingMetaId(null);
+                                }}
+                                placeholder="Ex.: Área Externa"
+                                className="mt-0.5 w-full rounded-md border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setEditingMetaId(null)}
+                                className="rounded-md border border-slate-200 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-white dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                Cancelar
+                              </button>
+                              <button
+                                type="submit"
+                                disabled={!editNameDraft.trim()}
+                                className="rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                              >
+                                Salvar
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex min-w-0 items-center gap-1.5">
+                              <h2 className="truncate font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                                {cam.name}
+                              </h2>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingMetaId(cam.id);
+                                  setEditNameDraft(cam.name);
+                                  setEditRoomDraft(cam.room);
+                                }}
+                                title={`Editar nome e ambiente de ${cam.name}`}
+                                aria-label={`Editar nome e ambiente de ${cam.name}`}
+                                className="rounded-md p-1 text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                              >
+                                <Pencil className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                            <span className="shrink-0 text-xs text-slate-500 dark:text-slate-400">
+                              {cam.room}
+                            </span>
+                          </div>
+                        )}
                         <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
                           Cota {cam.quotaGb ?? 20} GB · {cam.retentionDays ?? 7}d · Loop{' '}
                           {cam.loopRecording !== false ? 'ativo' : 'pausado'}

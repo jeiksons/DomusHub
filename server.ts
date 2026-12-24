@@ -3339,6 +3339,40 @@ async function startServer(): Promise<void> {
       return;
     }
     const body = req.body ?? {};
+    let renamedOrMoved = false;
+    if (typeof body.name === 'string') {
+      const nextName = body.name.trim().slice(0, 80);
+      if (nextName && nextName !== cam.name) {
+        cam.name = nextName;
+        renamedOrMoved = true;
+      }
+    }
+    if (typeof body.room === 'string') {
+      const nextRoom = body.room.trim().slice(0, 60);
+      if (nextRoom && nextRoom !== cam.room) {
+        cam.room = nextRoom;
+        renamedOrMoved = true;
+      }
+    }
+    if (typeof body.resolution === 'string') {
+      const nextRes = body.resolution.trim().slice(0, 30);
+      if (nextRes) {
+        cam.resolution = nextRes;
+      }
+    }
+    if (renamedOrMoved) {
+      let updatedEvents = false;
+      for (const ev of motionEvents) {
+        if (ev.cameraId === cam.id) {
+          ev.cameraName = cam.name;
+          ev.room = cam.room;
+          updatedEvents = true;
+        }
+      }
+      if (updatedEvents) {
+        saveMotionEvents();
+      }
+    }
     if (typeof body.streamMode === 'string' && ['snapshot', 'hls', 'webrtc'].includes(body.streamMode)) {
       cam.streamMode = body.streamMode as CameraDevice['streamMode'];
     }
