@@ -44,6 +44,7 @@ const MOTION_EVENTS_FILE = path.join(DATA_DIR, 'motion_events.json');
 const STREAMS_DIR = path.resolve(__dirname, 'streams');
 const DEFAULT_RECORDINGS_DIR = path.resolve(__dirname, 'recordings');
 const STATE_FILE = path.join(DATA_DIR, 'hub_state.json');
+const STATE_BACKUP_FILE = path.join(DATA_DIR, 'hub_state.backup.json');
 const RULES_FILE = path.join(DATA_DIR, 'rules.json');
 const BYTES_PER_GB = 1024 ** 3;
 const VIDEO_EXTS = new Set(['.mp4', '.mkv', '.ts', '.avi', '.mov']);
@@ -2652,62 +2653,7 @@ function createInitialState(): HubState {
     },
   ];
 
-  const cameras: CameraDevice[] = [
-    {
-      id: 'cam-entrada',
-      name: 'Entrada & Garagem',
-      room: 'Área Externa',
-      rtspUrl: 'rtsp://admin:****@192.168.1.90:554/h264Preview_01_main',
-      streamMode: 'hls',
-      hlsPath: '/streams/cam-entrada/index.m3u8',
-      resolution: '2560×1440',
-      fps: 24,
-      motionDetection: true,
-      recording: true,
-      online: true,
-      imageUrl: '/src/assets/images/cam_entrada_garagem_1797552185555.jpg',
-      lastSnapshotAt: ts,
-      quotaGb: 50,
-      retentionDays: 10,
-      loopRecording: true,
-    },
-    {
-      id: 'cam-sala',
-      name: 'Sala de Estar',
-      room: 'Sala de Estar',
-      rtspUrl: 'rtsp://admin:****@192.168.1.91:554/stream1',
-      streamMode: 'snapshot',
-      hlsPath: '/streams/cam-sala/index.m3u8',
-      resolution: '1920×1080',
-      fps: 20,
-      motionDetection: false,
-      recording: false,
-      online: true,
-      imageUrl: '/src/assets/images/cam_sala_estar_1797552185953.jpg',
-      lastSnapshotAt: ts,
-      quotaGb: 25,
-      retentionDays: 5,
-      loopRecording: true,
-    },
-    {
-      id: 'cam-varanda',
-      name: 'Varanda Gourmet',
-      room: 'Varanda Gourmet',
-      rtspUrl: 'rtsp://admin:****@192.168.1.92:554/ch0_0.264',
-      streamMode: 'webrtc',
-      hlsPath: '/streams/cam-varanda/index.m3u8',
-      resolution: '1920×1080',
-      fps: 30,
-      motionDetection: true,
-      recording: true,
-      online: true,
-      imageUrl: '/src/assets/images/cam_varanda_gourmet_1797552186206.jpg',
-      lastSnapshotAt: ts,
-      quotaGb: 45,
-      retentionDays: 7,
-      loopRecording: true,
-    },
-  ];
+  const cameras: CameraDevice[] = [];
 
   const routines: RoutineRule[] = [
     {
@@ -2878,43 +2824,127 @@ function ensureDataDir(): void {
   }
 }
 
+const DEMO_CAMERA_IDS = new Set(['cam-entrada', 'cam-sala', 'cam-varanda']);
+
+function isUntouchedDemoCamera(cam: CameraDevice): boolean {
+  if (!DEMO_CAMERA_IDS.has(cam.id)) return false;
+  const url = String(cam.rtspUrl || '');
+  return (
+    url.includes('****@192.168.1.90') ||
+    url.includes('****@192.168.1.91') ||
+    url.includes('****@192.168.1.92')
+  );
+}
+
+function parseStateFile(filePath: string): HubState | null {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8').trim();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as HubState;
+    if (parsed && Array.isArray(parsed.climate) && Array.isArray(parsed.routines)) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function migrateAndSanitizeLoadedState(parsed: HubState): {state: HubState; changed: boolean} {
+  let changed = false;
+  if (!parsed.storageConfig) {
+    parsed.storageConfig = createDefaultStorageConfig();
+    changed = true;
+  }
+
+  const rawCameras = Array.isArray(parsed.cameras) ? parsed.cameras : [];
+  const filteredCameras = rawCameras.filter((cam) => !isUntouchedDemoCamera(cam));
+  const removedDemoIds = new Set(
+    rawCameras.filter((cam) => isUntouchedDemoCamera(cam)).map((cam) => cam.id),
+  );
+  if (removedDemoIds.size > 0) {
+    changed = true;
+    console.log(`[cameras] Removidas ${removedDemoIds.size} câmera(s) de demonstração.`);
+  }
+
+  parsed.cameras = filteredCameras.map((cam) => ({
+    ...cam,
+    quotaGb: typeof cam.quotaGb === 'number' ? cam.quotaGb : 20,
+    retentionDays: typeof cam.retentionDays === 'number' ? cam.retentionDays : 7,
+    loopRecording: typeof cam.loopRecording === 'boolean' ? cam.loopRecording : true,
+    ptzEnabled: typeof cam.ptzEnabled === 'boolean' ? cam.ptzEnabled : true,
+    ptzPort: typeof cam.ptzPort === 'number' ? cam.ptzPort : 80,
+    ptzPresets: Array.isArray(cam.ptzPresets) ? cam.ptzPresets : [],
+  }));
+
+  if (!Array.isArray(parsed.mosaicPlans) || parsed.mosaicPlans.length === 0) {
+    parsed.mosaicPlans = createDefaultMosaicPlans(parsed.cameras);
+    changed = true;
+  } else if (removedDemoIds.size > 0) {
+    parsed.mosaicPlans = parsed.mosaicPlans.map((plan) => ({
+      ...plan,
+      slots: plan.slots.map((slot) => (slot && removedDemoIds.has(slot) ? null : slot)),
+    }));
+  }
+
+  if (!Array.isArray(parsed.emaps) || parsed.emaps.length === 0) {
+    parsed.emaps = createDefaultEmaps(parsed.cameras);
+    changed = true;
+  } else if (removedDemoIds.size > 0) {
+    parsed.emaps = parsed.emaps.map((floor) => ({
+      ...floor,
+      pins: floor.pins.filter((pin) => !removedDemoIds.has(pin.cameraId)),
+    }));
+  }
+
+  parsed.logs = (parsed.logs ?? []).map((entry) => ({
+    ...entry,
+    message: maskRtspSecrets(entry.message),
+    payload: maskRtspSecrets(entry.payload),
+  }));
+
+  return {state: parsed, changed};
+}
+
 function loadState(): HubState {
   ensureDataDir();
+
+  const primary = parseStateFile(STATE_FILE);
+  if (primary) {
+    const {state, changed} = migrateAndSanitizeLoadedState(primary);
+    if (changed) {
+      saveState(state);
+    } else if (state.cameras.length > 0 && !fs.existsSync(STATE_BACKUP_FILE)) {
+      try {
+        writeFileAtomic(STATE_BACKUP_FILE, JSON.stringify(state, null, 2));
+      } catch {
+        // ignore backup error
+      }
+    }
+    return state;
+  }
+
+  // Primary state missing, empty, or corrupted — preserve corrupt file before recovering
   if (fs.existsSync(STATE_FILE)) {
     try {
-      const raw = fs.readFileSync(STATE_FILE, 'utf-8');
-      const parsed = JSON.parse(raw) as HubState;
-      if (parsed && Array.isArray(parsed.climate) && Array.isArray(parsed.routines)) {
-        // Migrate older hub_state.json files missing storageConfig or camera quotas
-        if (!parsed.storageConfig) {
-          parsed.storageConfig = createDefaultStorageConfig();
-        }
-        parsed.cameras = (parsed.cameras ?? []).map((cam) => ({
-          ...cam,
-          quotaGb: typeof cam.quotaGb === 'number' ? cam.quotaGb : 20,
-          retentionDays: typeof cam.retentionDays === 'number' ? cam.retentionDays : 7,
-          loopRecording: typeof cam.loopRecording === 'boolean' ? cam.loopRecording : true,
-          ptzEnabled: typeof cam.ptzEnabled === 'boolean' ? cam.ptzEnabled : true,
-          ptzPort: typeof cam.ptzPort === 'number' ? cam.ptzPort : 80,
-          ptzPresets: Array.isArray(cam.ptzPresets) ? cam.ptzPresets : [],
-        }));
-        if (!Array.isArray(parsed.mosaicPlans) || parsed.mosaicPlans.length === 0) {
-          parsed.mosaicPlans = createDefaultMosaicPlans(parsed.cameras);
-        }
-        if (!Array.isArray(parsed.emaps) || parsed.emaps.length === 0) {
-          parsed.emaps = createDefaultEmaps(parsed.cameras);
-        }
-        parsed.logs = (parsed.logs ?? []).map((entry) => ({
-          ...entry,
-          message: maskRtspSecrets(entry.message),
-          payload: maskRtspSecrets(entry.payload),
-        }));
-        return parsed;
-      }
+      const corruptPath = path.join(DATA_DIR, `hub_state.corrupt-${Date.now()}.json`);
+      fs.copyFileSync(STATE_FILE, corruptPath);
+      console.warn(`[storage] hub_state.json estava vazio/corrompido; cópia salva em ${path.basename(corruptPath)}`);
     } catch {
-      // fallback to initial state
+      // ignore copy error
     }
   }
+
+  // Automatically restore from backup if available so registered cameras are never lost
+  const backup = parseStateFile(STATE_BACKUP_FILE);
+  if (backup) {
+    console.log('[storage] Estado restaurado automaticamente a partir de hub_state.backup.json');
+    const {state} = migrateAndSanitizeLoadedState(backup);
+    saveState(state);
+    return state;
+  }
+
   const initial = createInitialState();
   saveState(initial);
   return initial;
@@ -2923,8 +2953,13 @@ function loadState(): HubState {
 function saveState(state: HubState): void {
   try {
     ensureDataDir();
-    writeFileAtomic(STATE_FILE, JSON.stringify(state, null, 2));
+    const serialized = JSON.stringify(state, null, 2);
+    writeFileAtomic(STATE_FILE, serialized);
     writeFileAtomic(RULES_FILE, JSON.stringify(state.routines, null, 2));
+    // Maintain a protected backup copy whenever real cameras exist (or backup doesn't exist yet)
+    if (state.cameras.length > 0 || !fs.existsSync(STATE_BACKUP_FILE)) {
+      writeFileAtomic(STATE_BACKUP_FILE, serialized);
+    }
   } catch (err) {
     console.error('[storage] Falha ao salvar estado (disco cheio ou sem permissão):', err instanceof Error ? err.message : String(err));
   }
