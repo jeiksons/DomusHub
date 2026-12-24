@@ -2,17 +2,22 @@ import {
   AlertCircle,
   CalendarClock,
   Check,
+  ChevronLeft,
+  ChevronRight,
   Download,
   Film,
   Image as ImageIcon,
   Loader2,
   Play,
   RefreshCw,
+  RotateCcw,
   Scissors,
   Search,
   ShieldAlert,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import type {
@@ -84,6 +89,28 @@ function formatDateLabel(dateKey: string): string {
 
 const DEFAULT_SEGMENT_MIN = 15;
 const FILENAME_STAMP_RE = /(\d{4})-(\d{2})-(\d{2})[_T ](\d{2})[-:](\d{2})[-:](\d{2})/;
+const ZOOM_WINDOWS_MIN = [1440, 720, 360, 180, 60, 30, 15, 5] as const;
+
+function formatZoomLabel(windowMin: number): string {
+  if (windowMin >= 60) {
+    const h = windowMin / 60;
+    return `${h}h`;
+  }
+  return `${windowMin}m`;
+}
+
+function formatMinuteOfDay(minOfDay: number, includeSeconds = false): string {
+  const clamped = Math.max(0, Math.min(1440, minOfDay));
+  if (clamped >= 1440) return includeSeconds ? '24:00:00' : '24:00';
+  const totalSec = Math.round(clamped * 60);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (includeSeconds) {
+    return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+}
 
 function getLocalDateKey(value: Date | string | number): string {
   const d = value instanceof Date ? value : new Date(value);
@@ -193,8 +220,35 @@ export function RecordingsModule({
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playerSectionRef = useRef<HTMLElement | null>(null);
+  const timelineTracksRef = useRef<HTMLDivElement | null>(null);
+  const minimapRef = useRef<HTMLDivElement | null>(null);
   const pendingSeekRef = useRef<{itemId: string; seconds: number; autoPlay: boolean} | null>(null);
   const pendingJumpEventRef = useRef<MotionEvent | null>(null);
+
+  // Timeline zoom & pan state (window size in minutes + start offset in minutes of day)
+  const [zoomIdx, setZoomIdx] = useState<number>(0);
+  const [viewStartMin, setViewStartMin] = useState<number>(0);
+  const windowMin = ZOOM_WINDOWS_MIN[zoomIdx] ?? 1440;
+  const viewEndMin = Math.min(1440, viewStartMin + windowMin);
+  const isZoomed = windowMin < 1440;
+
+  const clampViewStart = useCallback((start: number, winMin: number) => {
+    const maxStart = Math.max(0, 1440 - winMin);
+    return Math.max(0, Math.min(maxStart, start));
+  }, []);
+
+  const setZoomAtMinute = useCallback(
+    (nextIdxRaw: number, centerMin?: number) => {
+      const nextIdx = Math.max(0, Math.min(ZOOM_WINDOWS_MIN.length - 1, nextIdxRaw));
+      const nextWin = ZOOM_WINDOWS_MIN[nextIdx];
+      setZoomIdx(nextIdx);
+      setViewStartMin((prevStart) => {
+        const anchor = centerMin ?? prevStart + windowMin / 2;
+        return clampViewStart(anchor - nextWin / 2, nextWin);
+      });
+    },
+    [clampViewStart, windowMin],
+  );
 
   // Range export modal state
   const [rangeCameraId, setRangeCameraId] = useState<string>(
@@ -400,6 +454,78 @@ export function RecordingsModule({
     handleJumpToMotionEvent(ev, data.items);
   }, [cameraFilter, data, dateFilter, handleJumpToMotionEvent, loading]);
 
+  const getPreferredZoomCenterMin = useCallback((): number => {
+    if (activeMotionEvent && getLocalDateKey(activeMotionEvent.timestamp) === timelineDateKey) {
+      return getLocalMinutesOfDay(new Date(activeMotionEvent.timestamp).getTime());
+    }
+    if (selectedItem && selectedItem.dateKey === timelineDateKey) {
+      const range = getRecordingRangeMs(selectedItem);
+      return getLocalMinutesOfDay((range.startMs + range.endMs) / 2);
+    }
+    return viewStartMin + windowMin / 2;
+  }, [activeMotionEvent, selectedItem, timelineDateKey, viewStartMin, windowMin]);
+
+  // Keep jumped-to motion events visible inside the current zoom window (only when the active event changes)
+  const lastCenteredEventIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!activeMotionEvent) {
+      lastCenteredEventIdRef.current = null;
+      return;
+    }
+    if (lastCenteredEventIdRef.current === activeMotionEvent.id) return;
+    lastCenteredEventIdRef.current = activeMotionEvent.id;
+    if (!isZoomed) return;
+    if (getLocalDateKey(activeMotionEvent.timestamp) !== timelineDateKey) return;
+    const minOfDay = getLocalMinutesOfDay(new Date(activeMotionEvent.timestamp).getTime());
+    if (minOfDay < viewStartMin || minOfDay > viewEndMin) {
+      setViewStartMin(clampViewStart(minOfDay - windowMin / 2, windowMin));
+    }
+  }, [activeMotionEvent, clampViewStart, isZoomed, timelineDateKey, viewEndMin, viewStartMin, windowMin]);
+
+  // Ctrl/Cmd + mouse wheel zoom centered on cursor inside the timeline tracks
+  useEffect(() => {
+    const el = timelineTracksRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const labelOffsetPx = window.innerWidth >= 640 ? 188 : 0;
+      const trackWidth = Math.max(1, rect.width - labelOffsetPx);
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left - labelOffsetPx) / trackWidth));
+      const cursorMin = viewStartMin + ratio * windowMin;
+      const delta = e.deltaY < 0 ? 1 : -1;
+      const nextIdx = Math.max(0, Math.min(ZOOM_WINDOWS_MIN.length - 1, zoomIdx + delta));
+      if (nextIdx === zoomIdx) return;
+      const nextWin = ZOOM_WINDOWS_MIN[nextIdx];
+      setZoomIdx(nextIdx);
+      setViewStartMin(clampViewStart(cursorMin - ratio * nextWin, nextWin));
+    };
+    el.addEventListener('wheel', handleWheel, {passive: false});
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, [clampViewStart, viewStartMin, windowMin, zoomIdx]);
+
+  const timelineAxisTicks = useMemo(() => {
+    if (!isZoomed) {
+      return [0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => ({
+        key: `tick-${h}`,
+        leftPct: (h / 24) * 100,
+        label: `${String(h).padStart(2, '0')}h`,
+      }));
+    }
+    const tickCount = 8;
+    const includeSeconds = windowMin <= 15;
+    return Array.from({length: tickCount + 1}, (_, idx) => {
+      const ratio = idx / tickCount;
+      const min = viewStartMin + ratio * windowMin;
+      return {
+        key: `tick-${idx}`,
+        leftPct: ratio * 100,
+        label: formatMinuteOfDay(min, includeSeconds),
+      };
+    });
+  }, [isZoomed, viewStartMin, windowMin]);
+
   const timelineLanes = useMemo(() => {
     if (!timelineDateKey) return [];
     const itemsOnDay = (data?.items ?? []).filter((item) => item.dateKey === timelineDateKey);
@@ -411,16 +537,17 @@ export function RecordingsModule({
         : cameras;
 
     const lanes = visibleCameras.map((cam) => {
-      const blocks = itemsOnDay
+      const allBlocks = itemsOnDay
         .filter((item) => item.cameraId === cam.id)
         .map((item) => {
           const range = getRecordingRangeMs(item);
-          const startMin = getLocalMinutesOfDay(range.startMs);
-          const endMin = Math.max(startMin + 1, getLocalMinutesOfDay(range.endMs));
-          const wrapsMidnight = range.endMs > range.startMs && endMin < startMin;
-          const durationMin = wrapsMidnight ? 1440 - startMin : Math.max(item.isVideo ? 6 : 2, endMin - startMin);
-          const leftPct = Math.max(0, Math.min(99.2, (startMin / 1440) * 100));
-          const widthPct = Math.max(0.7, Math.min(100 - leftPct, (durationMin / 1440) * 100));
+          const rawStartMin = getLocalMinutesOfDay(range.startMs);
+          const rawEndMin = getLocalMinutesOfDay(range.endMs);
+          const wrapsMidnight = range.endMs > range.startMs && rawEndMin < rawStartMin;
+          const segStartMin = rawStartMin;
+          const segEndMin = wrapsMidnight
+            ? 1440
+            : Math.min(1440, Math.max(segStartMin + (item.isVideo ? 6 : 2), rawEndMin));
           const kind: 'video' | 'snapshot' = item.isVideo ? 'video' : 'snapshot';
           const startLabel = new Date(range.startMs).toLocaleTimeString('pt-BR', {
             hour: '2-digit',
@@ -430,39 +557,95 @@ export function RecordingsModule({
             hour: '2-digit',
             minute: '2-digit',
           });
-          return {item, leftPct, widthPct, kind, timeLabel: `${startLabel}–${endLabel}`};
+          return {item, segStartMin, segEndMin, kind, timeLabel: `${startLabel}–${endLabel}`};
         });
 
-      const markers = eventsOnDay
+      const blocks = allBlocks
+        .filter((b) => b.segEndMin >= viewStartMin && b.segStartMin <= viewEndMin)
+        .map((b) => {
+          const clippedStart = Math.max(b.segStartMin, viewStartMin);
+          const clippedEnd = Math.min(b.segEndMin, viewEndMin);
+          const leftPct = Math.max(0, Math.min(99.5, ((clippedStart - viewStartMin) / windowMin) * 100));
+          const widthPct = Math.max(0.6, Math.min(100 - leftPct, ((clippedEnd - clippedStart) / windowMin) * 100));
+          return {item: b.item, leftPct, widthPct, kind: b.kind, timeLabel: b.timeLabel};
+        });
+
+      const allMarkers = eventsOnDay
         .filter((ev) => ev.cameraId === cam.id)
         .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime())
         .map((ev) => {
           const evMs = new Date(ev.timestamp).getTime();
           const minOfDay = getLocalMinutesOfDay(evMs);
-          const leftPct = Math.max(0.6, Math.min(99.4, (minOfDay / 1440) * 100));
           const match = findMatchingVideoForMotion(ev, itemsOnDay);
           const timeLabel = new Date(evMs).toLocaleTimeString('pt-BR');
-          return {ev, leftPct, timeLabel, hasVideo: Boolean(match), seekSeconds: match?.seekSeconds ?? null};
+          return {ev, minOfDay, timeLabel, hasVideo: Boolean(match), seekSeconds: match?.seekSeconds ?? null};
         });
 
-      return {cam, blocks, markers};
+      const markers = allMarkers
+        .filter((m) => m.minOfDay >= viewStartMin && m.minOfDay <= viewEndMin)
+        .map((m) => {
+          const leftPct = Math.max(0.6, Math.min(99.4, ((m.minOfDay - viewStartMin) / windowMin) * 100));
+          return {ev: m.ev, leftPct, timeLabel: m.timeLabel, hasVideo: m.hasVideo, seekSeconds: m.seekSeconds};
+        });
+
+      return {cam, blocks, markers, totalBlocks: allBlocks.length, totalMarkers: allMarkers.length, allBlocks, allMarkers};
     });
 
     // Prioritize cameras with recordings or motion detections on the selected date
     return lanes.sort((a, b) => {
-      const scoreA = a.markers.length * 10 + a.blocks.length;
-      const scoreB = b.markers.length * 10 + b.blocks.length;
+      const scoreA = a.totalMarkers * 10 + a.totalBlocks;
+      const scoreB = b.totalMarkers * 10 + b.totalBlocks;
       if (scoreA !== scoreB) return scoreB - scoreA;
       return a.cam.name.localeCompare(b.cam.name);
     });
-  }, [cameraFilter, cameras, data, motionEvents, timelineDateKey]);
+  }, [cameraFilter, cameras, data, motionEvents, timelineDateKey, viewEndMin, viewStartMin, windowMin]);
+
+  const minimapOverview = useMemo(() => {
+    const blocks: Array<{key: string; leftPct: number; widthPct: number}> = [];
+    const markers: Array<{key: string; leftPct: number}> = [];
+    for (const lane of timelineLanes) {
+      for (const b of lane.allBlocks) {
+        const leftPct = Math.max(0, Math.min(99.5, (b.segStartMin / 1440) * 100));
+        const widthPct = Math.max(0.5, Math.min(100 - leftPct, ((b.segEndMin - b.segStartMin) / 1440) * 100));
+        blocks.push({key: `mm-b-${b.item.id}`, leftPct, widthPct});
+      }
+      for (const m of lane.allMarkers) {
+        markers.push({key: `mm-m-${m.ev.id}`, leftPct: Math.max(0.3, Math.min(99.7, (m.minOfDay / 1440) * 100))});
+      }
+    }
+    return {blocks, markers};
+  }, [timelineLanes]);
+
+  const handleMinimapPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const el = minimapRef.current;
+    if (!el || !isZoomed) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const updateFromClientX = (clientX: number) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const targetCenter = ratio * 1440;
+      setViewStartMin(clampViewStart(targetCenter - windowMin / 2, windowMin));
+    };
+    updateFromClientX(e.clientX);
+
+    const onMove = (ev: PointerEvent) => updateFromClientX(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
 
   const timelineTotals = useMemo(() => {
     let recordings = 0;
     let detections = 0;
     for (const lane of timelineLanes) {
-      recordings += lane.blocks.length;
-      detections += lane.markers.length;
+      recordings += lane.totalBlocks;
+      detections += lane.totalMarkers;
     }
     return {recordings, detections};
   }, [timelineLanes]);
@@ -752,7 +935,7 @@ export function RecordingsModule({
         </div>
       </section>
 
-      {/* Linha do Tempo 24h dividida por câmera com marcações de movimento */}
+      {/* Linha do Tempo 24h dividida por câmera com zoom e marcações de movimento */}
       {timelineDateKey && timelineLanes.length > 0 && (
         <section
           aria-label="Linha do Tempo por Câmera"
@@ -774,7 +957,75 @@ export function RecordingsModule({
                 )
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400">
+
+            {/* Controles de Zoom */}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-950"
+                title="Dica: segure Ctrl + rolagem do mouse sobre a linha do tempo para dar zoom no ponteiro"
+              >
+                <button
+                  type="button"
+                  disabled={zoomIdx <= 0}
+                  onClick={() => setZoomAtMinute(zoomIdx - 1, getPreferredZoomCenterMin())}
+                  aria-label="Diminuir zoom da linha do tempo"
+                  className="rounded-md p-1 text-slate-600 transition-colors hover:bg-white hover:text-slate-900 disabled:opacity-35 disabled:hover:bg-transparent dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <ZoomOut className="h-3.5 w-3.5" />
+                </button>
+                <span className="min-w-[42px] px-1.5 text-center font-mono text-[11px] font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                  {formatZoomLabel(windowMin)}
+                </span>
+                <button
+                  type="button"
+                  disabled={zoomIdx >= ZOOM_WINDOWS_MIN.length - 1}
+                  onClick={() => setZoomAtMinute(zoomIdx + 1, getPreferredZoomCenterMin())}
+                  aria-label="Aumentar zoom da linha do tempo"
+                  className="rounded-md p-1 text-slate-600 transition-colors hover:bg-white hover:text-slate-900 disabled:opacity-35 disabled:hover:bg-transparent dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <ZoomIn className="h-3.5 w-3.5" />
+                </button>
+              </div>
+
+              <div className="hidden items-center gap-1 sm:flex">
+                {[0, 2, 4, 6].map((idx) => {
+                  const active = zoomIdx === idx;
+                  return (
+                    <button
+                      key={`zp-${idx}`}
+                      type="button"
+                      onClick={() => setZoomAtMinute(idx, getPreferredZoomCenterMin())}
+                      className={`rounded-md border px-2 py-1 font-mono text-[10px] font-medium tabular-nums transition-colors ${
+                        active
+                          ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                          : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {formatZoomLabel(ZOOM_WINDOWS_MIN[idx])}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {isZoomed && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setZoomIdx(0);
+                    setViewStartMin(0);
+                  }}
+                  title="Voltar para visão completa de 24h"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  24h
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-3">
               <span className="inline-flex items-center gap-1">
                 <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" />
                 Gravação
@@ -792,10 +1043,15 @@ export function RecordingsModule({
                 Selecionado
               </span>
             </div>
+            {isZoomed && (
+              <span className="font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                Janela: {formatMinuteOfDay(viewStartMin, windowMin <= 15)} – {formatMinuteOfDay(viewEndMin, windowMin <= 15)}
+              </span>
+            )}
           </div>
 
-          <div className="space-y-2">
-            {timelineLanes.map(({cam, blocks, markers}) => {
+          <div ref={timelineTracksRef} className="space-y-2">
+            {timelineLanes.map(({cam, blocks, markers, totalBlocks, totalMarkers}) => {
               const isCamFiltered = cameraFilter === cam.id;
               return (
                 <div
@@ -821,32 +1077,36 @@ export function RecordingsModule({
                             : 'text-slate-500 dark:text-slate-400'
                         }`}
                       >
-                        {blocks.length} arq ·{' '}
+                        {totalBlocks} arq ·{' '}
                         <span
                           className={
-                            markers.length > 0 && !isCamFiltered
+                            totalMarkers > 0 && !isCamFiltered
                               ? 'font-semibold text-amber-600 dark:text-amber-400'
                               : ''
                           }
                         >
-                          {markers.length} mov
+                          {totalMarkers} mov
                         </span>
                       </p>
                     </div>
                   </button>
 
-                  <div className="relative h-10 w-full flex-1 rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
-                    {[0, 3, 6, 9, 12, 15, 18, 21].map((h) => (
+                  <div className="relative h-10 w-full flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
+                    {timelineAxisTicks.slice(0, -1).map((tick) => (
                       <div
-                        key={h}
-                        style={{left: `${(h / 24) * 100}%`}}
+                        key={tick.key}
+                        style={{left: `${tick.leftPct}%`}}
                         className="pointer-events-none absolute top-0 bottom-0 border-l border-slate-200/80 dark:border-slate-800"
                       />
                     ))}
 
                     {blocks.length === 0 && markers.length === 0 && (
                       <span className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[10px] text-slate-400">
-                        Sem gravações ou detecções neste dia
+                        {isZoomed
+                          ? totalBlocks > 0 || totalMarkers > 0
+                            ? 'Nenhum evento neste intervalo de zoom'
+                            : 'Sem gravações ou detecções neste dia'
+                          : 'Sem gravações ou detecções neste dia'}
                       </span>
                     )}
 
@@ -919,16 +1179,69 @@ export function RecordingsModule({
           </div>
 
           <div className="flex items-center justify-between font-mono text-[10px] text-slate-400 tabular-nums sm:pl-[188px]">
-            <span>00h</span>
-            <span>03h</span>
-            <span>06h</span>
-            <span>09h</span>
-            <span>12h</span>
-            <span>15h</span>
-            <span>18h</span>
-            <span>21h</span>
-            <span>24h</span>
+            {timelineAxisTicks.map((tick) => (
+              <span key={`lbl-${tick.key}`}>{tick.label}</span>
+            ))}
           </div>
+
+          {/* Barra panorâmica (minimapa 24h) para navegar quando com zoom */}
+          {isZoomed && (
+            <div className="flex items-center gap-2 pt-1 sm:pl-[188px]">
+              <button
+                type="button"
+                disabled={viewStartMin <= 0}
+                onClick={() => setViewStartMin((prev) => clampViewStart(prev - windowMin * 0.5, windowMin))}
+                aria-label="Voltar na linha do tempo"
+                className="rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <ChevronLeft className="h-3.5 w-3.5" />
+              </button>
+
+              <div
+                ref={minimapRef}
+                onPointerDown={handleMinimapPointerDown}
+                role="slider"
+                aria-label="Navegar na janela de 24 horas"
+                aria-valuemin={0}
+                aria-valuemax={1440}
+                aria-valuenow={Math.round(viewStartMin)}
+                title="Clique ou arraste para mover o trecho com zoom"
+                className="relative h-6 flex-1 cursor-ew-resize overflow-hidden rounded-md border border-slate-200 bg-slate-100 select-none touch-none dark:border-slate-700 dark:bg-slate-950"
+              >
+                {minimapOverview.blocks.map((b) => (
+                  <span
+                    key={b.key}
+                    style={{left: `${b.leftPct}%`, width: `${b.widthPct}%`}}
+                    className="pointer-events-none absolute top-1.5 bottom-1.5 rounded-[1px] bg-sky-400/55"
+                  />
+                ))}
+                {minimapOverview.markers.map((m) => (
+                  <span
+                    key={m.key}
+                    style={{left: `${m.leftPct}%`}}
+                    className="pointer-events-none absolute top-0.5 bottom-0.5 w-[2px] -translate-x-1/2 bg-amber-500"
+                  />
+                ))}
+                <div
+                  style={{
+                    left: `${(viewStartMin / 1440) * 100}%`,
+                    width: `${Math.max(1.5, (windowMin / 1440) * 100)}%`,
+                  }}
+                  className="pointer-events-none absolute top-0 bottom-0 rounded-sm border-2 border-slate-900 bg-slate-900/10 dark:border-sky-400 dark:bg-sky-400/15"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={viewEndMin >= 1440}
+                onClick={() => setViewStartMin((prev) => clampViewStart(prev + windowMin * 0.5, windowMin))}
+                aria-label="Avançar na linha do tempo"
+                className="rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-50 disabled:opacity-35 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {motionNotice && (
             <div
