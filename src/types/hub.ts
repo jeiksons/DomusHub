@@ -193,6 +193,24 @@ export interface StorageStatusResponse {
   disk: StorageDiskStatus;
 }
 
+export interface CacheCleanupBucket {
+  files: number;
+  bytes: number;
+}
+
+export interface CacheCleanupResponse {
+  deletedFiles: number;
+  freedBytes: number;
+  breakdown: {
+    tempExports: CacheCleanupBucket;
+    streamsCache: CacheCleanupBucket;
+    orphanSnapshots: CacheCleanupBucket;
+    incompleteRecordings: CacheCleanupBucket;
+    npmCache: CacheCleanupBucket;
+  };
+  disk: StorageDiskStatus;
+}
+
 export interface DetectedStorageDisk {
   id: string;
   name: string;

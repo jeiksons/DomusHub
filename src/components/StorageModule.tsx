@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Eraser,
   Film,
   HardDrive,
   Plus,
@@ -14,6 +15,7 @@ import {
 } from 'lucide-react';
 import {useCallback, useEffect, useState} from 'react';
 import type {
+  CacheCleanupResponse,
   CameraStorageUsage,
   DetectedStorageDisk,
   StorageConfig,
@@ -57,6 +59,7 @@ interface StorageModuleProps {
     deletedFiles: number;
     status: StorageStatusResponse['disk'];
   }>;
+  onCleanCache?: () => Promise<CacheCleanupResponse>;
   onPurgeCameraRecordings: (id: string) => Promise<{disk: StorageStatusResponse['disk']}>;
   onViewCameraRecordings?: (cameraId: string) => void;
 }
@@ -96,11 +99,13 @@ export function StorageModule({
   onUpdateConfig,
   onUpdateCameraStorage,
   onRunCleanup,
+  onCleanCache,
   onPurgeCameraRecordings,
   onViewCameraRecordings,
 }: StorageModuleProps) {
   const [status, setStatus] = useState<StorageStatusResponse | null>(null);
   const [disks, setDisks] = useState<DetectedStorageDisk[]>([]);
+  const [lastCacheCleanup, setLastCacheCleanup] = useState<CacheCleanupResponse | null>(null);
   const [helperReady, setHelperReady] = useState(false);
   const [setupCommand, setSetupCommand] = useState(
     'cd ~/domushub-app && sudo bash scripts/setup-disk-helper.sh',
@@ -367,6 +372,23 @@ export function StorageModule({
     }
   };
 
+  const handleCleanCache = async () => {
+    if (!onCleanCache) return;
+    setLoadError(null);
+    try {
+      const res = await onCleanCache();
+      setLastCacheCleanup(res);
+      setStatus((prev) => (prev ? {...prev, disk: res.disk} : prev));
+      showToast(
+        res.deletedFiles > 0
+          ? `Cache limpo: ${res.deletedFiles} arquivo(s) (${formatBytes(res.freedBytes)} liberados).`
+          : 'Nenhum cache ou arquivo temporário antigo encontrado.',
+      );
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : 'Erro ao limpar cache e temporários');
+    }
+  };
+
   const handlePurgeCamera = async (cam: CameraStorageUsage) => {
     setLoadError(null);
     try {
@@ -431,6 +453,18 @@ export function StorageModule({
             <RefreshCw className="h-3.5 w-3.5" />
             Atualizar Disco
           </button>
+          {onCleanCache && (
+            <button
+              type="button"
+              disabled={Boolean(busyIds['storage-clean-cache'])}
+              onClick={handleCleanCache}
+              title="Remove arquivos temporários antigos, cache de streams inativos, snapshots órfãos e cache do npm sem afetar gravações ou configurações"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-60 whitespace-nowrap dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70"
+            >
+              <Eraser className="h-3.5 w-3.5" />
+              {busyIds['storage-clean-cache'] ? 'Limpando...' : 'Limpar Cache & Temp'}
+            </button>
+          )}
           <button
             type="button"
             disabled={Boolean(busyIds['storage-cleanup'])}
@@ -453,6 +487,34 @@ export function StorageModule({
         <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
           <Check className="h-3.5 w-3.5 shrink-0" />
           <span>{feedback}</span>
+        </div>
+      )}
+
+      {lastCacheCleanup && (
+        <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+          <div className="space-y-1">
+            <p className="font-medium">
+              Resultado da limpeza de cache:{' '}
+              <span className="font-mono tabular-nums">
+                {lastCacheCleanup.deletedFiles} arquivo(s) · {formatBytes(lastCacheCleanup.freedBytes)} liberados
+              </span>
+            </p>
+            <p className="font-mono text-[11px] opacity-85 tabular-nums">
+              Temp exportações: {lastCacheCleanup.breakdown.tempExports.files} ({formatBytes(lastCacheCleanup.breakdown.tempExports.bytes)}) ·
+              Streams antigos: {lastCacheCleanup.breakdown.streamsCache.files} ({formatBytes(lastCacheCleanup.breakdown.streamsCache.bytes)}) ·
+              Snapshots órfãos: {lastCacheCleanup.breakdown.orphanSnapshots.files} ({formatBytes(lastCacheCleanup.breakdown.orphanSnapshots.bytes)}) ·
+              Incompletos: {lastCacheCleanup.breakdown.incompleteRecordings.files} ({formatBytes(lastCacheCleanup.breakdown.incompleteRecordings.bytes)}) ·
+              Cache npm: {lastCacheCleanup.breakdown.npmCache.files} ({formatBytes(lastCacheCleanup.breakdown.npmCache.bytes)})
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLastCacheCleanup(null)}
+            aria-label="Fechar resumo da limpeza"
+            className="rounded p-1 hover:bg-black/5 dark:hover:bg-white/10"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
 

@@ -90,6 +90,7 @@ export default function App() {
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,
+    cleanStorageCache,
     purgeCameraRecordings,
     fetchRecordings,
     probeRecording,
@@ -361,6 +362,7 @@ export default function App() {
                   onUpdateConfig={updateStorageConfig}
                   onUpdateCameraStorage={updateCameraStorage}
                   onRunCleanup={runStorageCleanup}
+                  onCleanCache={cleanStorageCache}
                   onPurgeCameraRecordings={purgeCameraRecordings}
                   onViewCameraRecordings={(camId) => {
                     setRecordingsCameraFilter(camId);

@@ -1,5 +1,6 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {
+  CacheCleanupResponse,
   CameraScanResult,
   EmapCameraPin,
   HubState,
@@ -553,6 +554,12 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const cleanStorageCache = useCallback(
+    (): Promise<CacheCleanupResponse> =>
+      sendRest('storage-clean-cache', '/api/storage/clean-cache', 'POST'),
+    [sendRest],
+  );
+
   const purgeCameraRecordings = useCallback(
     (id: string) => sendRest(`cam-purge-${id}`, `/api/cameras/${id}/recordings`, 'DELETE'),
     [sendRest],
@@ -754,6 +761,7 @@ export function useHubConnection(customBaseUrl: string) {
     updateStorageConfig,
     updateCameraStorage,
     runStorageCleanup,
+    cleanStorageCache,
     purgeCameraRecordings,
     fetchRecordings,
     probeRecording,

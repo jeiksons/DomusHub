@@ -1583,12 +1583,28 @@ function loadMotionEvents(): MotionEvent[] {
 
 let motionEvents: MotionEvent[] = loadMotionEvents();
 
+function writeFileAtomic(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  const tmpPath = path.join(dir, `.${path.basename(targetPath)}.tmp-${process.pid}`);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf-8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function saveMotionEvents(): void {
   try {
     ensureMotionDir();
-    fs.writeFileSync(MOTION_EVENTS_FILE, JSON.stringify(motionEvents, null, 2), 'utf-8');
+    writeFileAtomic(MOTION_EVENTS_FILE, JSON.stringify(motionEvents, null, 2));
   } catch {
-    // ignore disk error
+    // ignore disk error without truncating existing file
   }
 }
 
@@ -2905,9 +2921,13 @@ function loadState(): HubState {
 }
 
 function saveState(state: HubState): void {
-  ensureDataDir();
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
-  fs.writeFileSync(RULES_FILE, JSON.stringify(state.routines, null, 2), 'utf-8');
+  try {
+    ensureDataDir();
+    writeFileAtomic(STATE_FILE, JSON.stringify(state, null, 2));
+    writeFileAtomic(RULES_FILE, JSON.stringify(state.routines, null, 2));
+  } catch (err) {
+    console.error('[storage] Falha ao salvar estado (disco cheio ou sem permissão):', err instanceof Error ? err.message : String(err));
+  }
 }
 
 const hubState: HubState = loadState();
@@ -4287,6 +4307,196 @@ async function startServer(): Promise<void> {
   app.post('/api/storage/cleanup', (_req, res) => {
     const result = enforceStorageQuotas('manual');
     res.json(result);
+  });
+
+  app.post('/api/storage/clean-cache', (_req, res) => {
+    const now = Date.now();
+    const TMP_MAX_AGE_MS = 30 * 60 * 1000; // 30 min
+    const CACHE_MAX_AGE_MS = 2 * 3600 * 1000; // 2 h
+
+    const breakdown = {
+      tempExports: {files: 0, bytes: 0},
+      streamsCache: {files: 0, bytes: 0},
+      orphanSnapshots: {files: 0, bytes: 0},
+      incompleteRecordings: {files: 0, bytes: 0},
+      npmCache: {files: 0, bytes: 0},
+    };
+
+    const safeRemoveFile = (filePath: string, rootDir: string): number | null => {
+      const resolvedRoot = path.resolve(rootDir);
+      const resolvedFile = path.resolve(filePath);
+      if (!resolvedFile.startsWith(resolvedRoot + path.sep)) return null;
+      try {
+        const st = fs.lstatSync(resolvedFile);
+        if (!st.isFile()) return null;
+        const size = st.size;
+        fs.unlinkSync(resolvedFile);
+        return size;
+      } catch {
+        return null;
+      }
+    };
+
+    const cleanDirRecursive = (
+      dirPath: string,
+      rootDir: string,
+      bucket: {files: number; bytes: number},
+      shouldDelete: (fullPath: string, stat: fs.Stats) => boolean,
+      removeEmptySubdirs = false,
+      depth = 0,
+    ) => {
+      if (depth > 6) return;
+      const resolvedRoot = path.resolve(rootDir);
+      const resolvedDir = path.resolve(dirPath);
+      if (resolvedDir !== resolvedRoot && !resolvedDir.startsWith(resolvedRoot + path.sep)) return;
+      let entries: fs.Dirent[];
+      try {
+        if (!fs.existsSync(resolvedDir)) return;
+        entries = fs.readdirSync(resolvedDir, {withFileTypes: true});
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const fullPath = path.join(resolvedDir, entry.name);
+        try {
+          const st = fs.lstatSync(fullPath);
+          if (st.isSymbolicLink()) continue;
+          if (st.isDirectory()) {
+            cleanDirRecursive(fullPath, rootDir, bucket, shouldDelete, removeEmptySubdirs, depth + 1);
+            if (removeEmptySubdirs) {
+              try {
+                if (fs.readdirSync(fullPath).length === 0) {
+                  fs.rmdirSync(fullPath);
+                }
+              } catch {
+                // ignore non-empty or busy subdir
+              }
+            }
+          } else if (st.isFile() && shouldDelete(fullPath, st)) {
+            const freed = safeRemoveFile(fullPath, rootDir);
+            if (freed !== null) {
+              bucket.files += 1;
+              bucket.bytes += freed;
+            }
+          }
+        } catch {
+          // ignore inaccessible entry
+        }
+      }
+    };
+
+    // 1. Orphan DomusHub temporary export/clip/concat files in os.tmpdir() older than 30 min
+    const tmpRoot = path.resolve(os.tmpdir());
+    try {
+      for (const name of fs.readdirSync(tmpRoot)) {
+        if (!/^domushub-(range|clip|concat|snap|tmp)-/i.test(name)) continue;
+        const fullPath = path.join(tmpRoot, name);
+        const st = fs.lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        if (now - st.mtimeMs < TMP_MAX_AGE_MS) continue;
+        const freed = safeRemoveFile(fullPath, tmpRoot);
+        if (freed !== null) {
+          breakdown.tempExports.files += 1;
+          breakdown.tempExports.bytes += freed;
+        }
+      }
+    } catch {
+      // ignore tmpdir scan errors
+    }
+
+    // 2. Old / orphan stream cache files inside STREAMS_DIR (skip active camera streams)
+    const activeCamIds = new Set(hubState.cameras.map((c) => c.id));
+    cleanDirRecursive(
+      STREAMS_DIR,
+      STREAMS_DIR,
+      breakdown.streamsCache,
+      (fullPath, st) => {
+        const rel = path.relative(STREAMS_DIR, fullPath);
+        const topSeg = rel.split(path.sep)[0] ?? '';
+        const baseName = path.basename(fullPath).toLowerCase();
+        const isOld = now - st.mtimeMs > CACHE_MAX_AGE_MS;
+        const isOrphanCam =
+          Boolean(topSeg) &&
+          !activeCamIds.has(topSeg) &&
+          !activeCamIds.has(path.basename(topSeg, path.extname(topSeg)));
+        const isTempExt = baseName.endsWith('.tmp') || baseName.endsWith('.part');
+        return isOld || isTempExt || isOrphanCam;
+      },
+      true,
+    );
+
+    // 3. Orphan motion snapshot files not referenced by any saved motion event
+    const referencedSnaps = new Set<string>();
+    for (const ev of motionEvents) {
+      if (ev.snapshotUrl) {
+        referencedSnaps.add(path.basename(ev.snapshotUrl.split('?')[0]));
+      }
+    }
+    cleanDirRecursive(
+      MOTION_SNAPSHOTS_DIR,
+      MOTION_SNAPSHOTS_DIR,
+      breakdown.orphanSnapshots,
+      (fullPath, st) => {
+        const base = path.basename(fullPath);
+        if (base.endsWith('.tmp')) return now - st.mtimeMs > TMP_MAX_AGE_MS;
+        const isEventMatch = motionEvents.some((ev) => base === `${ev.id}.jpg`);
+        return !referencedSnaps.has(base) && !isEventMatch && now - st.mtimeMs > TMP_MAX_AGE_MS;
+      },
+    );
+
+    // 4. Incomplete .tmp / .part recording leftovers older than 2h
+    const recDirsToScan = new Set<string>([
+      path.resolve(hubState.storageConfig.recordingsDir || DEFAULT_RECORDINGS_DIR),
+      path.resolve(DEFAULT_RECORDINGS_DIR),
+    ]);
+    for (const rDir of recDirsToScan) {
+      cleanDirRecursive(
+        rDir,
+        rDir,
+        breakdown.incompleteRecordings,
+        (fullPath, st) => {
+          const lower = path.basename(fullPath).toLowerCase();
+          return (lower.endsWith('.tmp') || lower.endsWith('.part')) && now - st.mtimeMs > CACHE_MAX_AGE_MS;
+        },
+      );
+    }
+
+    // 5. Safe user npm cache (~/.npm/_cacache) if writable
+    const npmCacheDir = path.resolve(os.homedir(), '.npm', '_cacache');
+    if (npmCacheDir.startsWith(path.resolve(os.homedir()) + path.sep)) {
+      cleanDirRecursive(
+        npmCacheDir,
+        npmCacheDir,
+        breakdown.npmCache,
+        (_fullPath, st) => now - st.mtimeMs > 0,
+        true,
+      );
+    }
+
+    const deletedFiles =
+      breakdown.tempExports.files +
+      breakdown.streamsCache.files +
+      breakdown.orphanSnapshots.files +
+      breakdown.incompleteRecordings.files +
+      breakdown.npmCache.files;
+    const freedBytes =
+      breakdown.tempExports.bytes +
+      breakdown.streamsCache.bytes +
+      breakdown.orphanSnapshots.bytes +
+      breakdown.incompleteRecordings.bytes +
+      breakdown.npmCache.bytes;
+
+    const disk = getStorageDiskStatus();
+    const log = appendLog(
+      'Armazenamento',
+      'Limpeza de Cache',
+      deletedFiles > 0
+        ? `Cache e temporários limpos: ${deletedFiles} arquivo(s) (${formatBytes(freedBytes)})`
+        : 'Nenhum cache ou arquivo temporário antigo encontrado para remover',
+      'clean-cache',
+    );
+    broadcastStateUpdate(log);
+    res.json({deletedFiles, freedBytes, breakdown, disk});
   });
 
   app.delete('/api/cameras/:id/recordings', (req, res) => {
