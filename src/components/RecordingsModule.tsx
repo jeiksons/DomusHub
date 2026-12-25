@@ -128,6 +128,8 @@ function getLocalMinutesOfDay(ms: number): number {
 
 function getRecordingRangeMs(item: RecordingItem, fallbackMin = DEFAULT_SEGMENT_MIN): {startMs: number; endMs: number} {
   const modifiedMs = new Date(item.modifiedAt).getTime();
+  const isActivelyRecording =
+    item.isVideo && Number.isFinite(modifiedMs) && Date.now() - modifiedMs < 120_000;
   const match = FILENAME_STAMP_RE.exec(item.fileName);
   if (match) {
     const startMs = new Date(
@@ -144,13 +146,14 @@ function getRecordingRangeMs(item: RecordingItem, fallbackMin = DEFAULT_SEGMENT_
         Number.isFinite(modifiedMs) &&
         modifiedMs > startMs &&
         modifiedMs - startMs <= 4 * 3600 * 1000;
-      const endMs = hasValidEnd ? modifiedMs : startMs + fallbackMin * 60 * 1000;
+      const baseEnd = hasValidEnd ? modifiedMs : startMs + fallbackMin * 60 * 1000;
+      const endMs = isActivelyRecording ? Math.max(baseEnd, Date.now()) : baseEnd;
       return {startMs, endMs};
     }
   }
   const safeEnd = Number.isFinite(modifiedMs) ? modifiedMs : Date.now();
   const spanMs = item.isVideo ? fallbackMin * 60 * 1000 : 60 * 1000;
-  return {startMs: safeEnd - spanMs, endMs: safeEnd};
+  return {startMs: safeEnd - spanMs, endMs: isActivelyRecording ? Math.max(safeEnd, Date.now()) : safeEnd};
 }
 
 function findMatchingVideoForMotion(
@@ -164,10 +167,14 @@ function findMatchingVideoForMotion(
   for (const item of items) {
     if (!item.isVideo || item.cameraId !== ev.cameraId) continue;
     const range = getRecordingRangeMs(item);
-    if (eventMs >= range.startMs - 5000 && eventMs <= range.endMs + 5000) {
+    // Tolerância de -10s antes do início e +20s após mtimeMs (latência de RTSP / flush de buffer)
+    if (eventMs >= range.startMs - 10_000 && eventMs <= range.endMs + 20_000) {
       const rawOffsetSec = Math.floor((eventMs - range.startMs) / 1000);
       const seekSeconds = Math.max(0, rawOffsetSec - 2);
-      const diff = eventMs >= range.startMs && eventMs <= range.endMs ? 0 : Math.min(Math.abs(eventMs - range.startMs), Math.abs(eventMs - range.endMs));
+      const diff =
+        eventMs >= range.startMs && eventMs <= range.endMs
+          ? 0
+          : Math.min(Math.abs(eventMs - range.startMs), Math.abs(eventMs - range.endMs));
       if (!best || diff < best.diff) {
         best = {item, seekSeconds, range, diff};
       }
@@ -202,8 +209,12 @@ export function RecordingsModule({
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  const [cameraFilter, setCameraFilter] = useState<string>(initialCameraId || 'all');
-  const [dateFilter, setDateFilter] = useState<string>('all');
+  const [cameraFilter, setCameraFilter] = useState<string>(
+    initialMotionEvent?.cameraId ?? initialCameraId ?? 'all',
+  );
+  const [dateFilter, setDateFilter] = useState<string>(() =>
+    initialMotionEvent ? getLocalDateKey(initialMotionEvent.timestamp) : 'all',
+  );
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [searchInput, setSearchInput] = useState<string>('');
   const [filterTab, setFilterTab] = useState<'calendar' | 'filters'>('calendar');
@@ -250,6 +261,7 @@ export function RecordingsModule({
   const minimapRef = useRef<HTMLDivElement | null>(null);
   const pendingSeekRef = useRef<{itemId: string; seconds: number; autoPlay: boolean} | null>(null);
   const pendingJumpEventRef = useRef<MotionEvent | null>(null);
+  const loadSeqRef = useRef<number>(0);
 
   // Debounce FFmpeg thumbnail requests while hovering across a video timeline
   const pendingPreviewUrl = scenePreview?.pendingUrl ?? null;
@@ -347,6 +359,7 @@ export function RecordingsModule({
   };
 
   const loadRecordings = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -356,20 +369,25 @@ export function RecordingsModule({
         type: typeFilter,
         search: searchInput,
       });
+      if (seq !== loadSeqRef.current) return;
       setData(res);
       setSelectedId((prev) => {
+        const pinnedId = pendingSeekRef.current?.itemId;
+        if (pinnedId && res.items.some((i) => i.id === pinnedId)) return pinnedId;
         if (prev && res.items.some((i) => i.id === prev)) return prev;
+        if (pendingJumpEventRef.current) return prev;
         return res.items[0]?.id ?? null;
       });
-      if (res.dates.length > 0 && !res.dates.includes(rangeDate)) {
-        setRangeDate(res.dates[0]);
+      if (res.dates.length > 0) {
+        setRangeDate((prev) => (res.dates.includes(prev) ? prev : res.dates[0]));
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : 'Falha ao carregar gravações');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
-  }, [cameraFilter, dateFilter, onFetchRecordings, rangeDate, searchInput, typeFilter]);
+  }, [cameraFilter, dateFilter, onFetchRecordings, searchInput, typeFilter]);
 
   useEffect(() => {
     loadRecordings();
@@ -547,18 +565,9 @@ export function RecordingsModule({
     }
   }, []);
 
-  const handleJumpToMotionEvent = useCallback(
-    (ev: MotionEvent, itemsOverride?: RecordingItem[]) => {
-      const pool = itemsOverride ?? data?.items ?? [];
+  const applyMatchedVideoJump = useCallback(
+    (ev: MotionEvent, match: {item: RecordingItem; seekSeconds: number}) => {
       setActiveMotionEvent(ev);
-      const match = findMatchingVideoForMotion(ev, pool);
-
-      if (!match) {
-        setMotionNotice({event: ev, matched: false});
-        playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
-        return;
-      }
-
       setMotionNotice({
         event: ev,
         matched: true,
@@ -579,54 +588,124 @@ export function RecordingsModule({
       }
       playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
     },
-    [applySeekNow, data, selectedId],
+    [applySeekNow, selectedId],
   );
 
-  // Trigger jump requested from Overview or Movimento & Eventos (even if filters already match)
+  const handleJumpToMotionEvent = useCallback(
+    (ev: MotionEvent, itemsOverride?: RecordingItem[], allowCrossDayFallback = true) => {
+      const pool = itemsOverride ?? data?.items ?? [];
+      setActiveMotionEvent(ev);
+      const match = findMatchingVideoForMotion(ev, pool);
+
+      if (match) {
+        applyMatchedVideoJump(ev, match);
+        return;
+      }
+
+      if (allowCrossDayFallback) {
+        // Fallback: busca em todos os dias dessa câmera (cobre travessia de meia-noite e diferença de fuso)
+        void onFetchRecordings({cameraId: ev.cameraId, date: 'all', type: 'video'})
+          .then((allRes) => {
+            const crossMatch = findMatchingVideoForMotion(ev, allRes.items);
+            if (crossMatch) {
+              pendingSeekRef.current = {
+                itemId: crossMatch.item.id,
+                seconds: crossMatch.seekSeconds,
+                autoPlay: true,
+              };
+              setMotionNotice({
+                event: ev,
+                matched: true,
+                seekSeconds: crossMatch.seekSeconds,
+                fileName: crossMatch.item.fileName,
+              });
+              setCameraFilter(ev.cameraId);
+              if (crossMatch.item.dateKey !== dateFilter) {
+                setDateFilter(crossMatch.item.dateKey);
+              }
+              setSelectedId(crossMatch.item.id);
+              playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+            } else {
+              setMotionNotice({event: ev, matched: false});
+              playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+            }
+          })
+          .catch(() => {
+            setMotionNotice({event: ev, matched: false});
+            playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+          });
+        return;
+      }
+
+      setMotionNotice({event: ev, matched: false});
+      playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+    },
+    [applyMatchedVideoJump, data, dateFilter, onFetchRecordings],
+  );
+
+  const selectedIdRef = useRef<string | null>(selectedId);
+  selectedIdRef.current = selectedId;
+
+  // Trigger jump requested from Overview or Movimento & Eventos (busca direta e sem race condition)
   useEffect(() => {
     if (!initialMotionEvent) return;
-    const evDate = getLocalDateKey(initialMotionEvent.timestamp);
-    setActiveMotionEvent(initialMotionEvent);
-    const alreadyMatches =
-      cameraFilter === initialMotionEvent.cameraId &&
-      dateFilter === evDate &&
-      typeFilter === 'all' &&
-      searchInput === '' &&
-      !loading &&
-      data !== null;
+    const targetEvent = initialMotionEvent;
+    setActiveMotionEvent(targetEvent);
+    pendingJumpEventRef.current = targetEvent;
 
-    if (alreadyMatches && data) {
-      pendingJumpEventRef.current = null;
-      handleJumpToMotionEvent(initialMotionEvent, data.items);
-    } else {
-      pendingJumpEventRef.current = initialMotionEvent;
-      setCameraFilter(initialMotionEvent.cameraId);
-      setDateFilter(evDate);
-      setTypeFilter('all');
-      setSearchInput('');
-    }
-    onConsumeInitialMotionEvent?.();
-  }, [
-    cameraFilter,
-    data,
-    dateFilter,
-    handleJumpToMotionEvent,
-    initialMotionEvent,
-    loading,
-    onConsumeInitialMotionEvent,
-    searchInput,
-    typeFilter,
-  ]);
+    const evDate = getLocalDateKey(targetEvent.timestamp);
+    setCameraFilter(targetEvent.cameraId);
+    setDateFilter(evDate);
+    setTypeFilter('all');
+    setSearchInput('');
 
-  // Consume pending jump once matching recordings arrive
-  useEffect(() => {
-    const ev = pendingJumpEventRef.current;
-    if (!ev || loading || !data) return;
-    const evDate = getLocalDateKey(ev.timestamp);
-    if (cameraFilter !== ev.cameraId || dateFilter !== evDate) return;
-    pendingJumpEventRef.current = null;
-    handleJumpToMotionEvent(ev, data.items);
-  }, [cameraFilter, data, dateFilter, handleJumpToMotionEvent, loading]);
+    let cancelled = false;
+    void onFetchRecordings({cameraId: targetEvent.cameraId, date: 'all', type: 'video'})
+      .then((allRes) => {
+        if (cancelled) return;
+        const match = findMatchingVideoForMotion(targetEvent, allRes.items);
+        if (match) {
+          pendingJumpEventRef.current = null;
+          pendingSeekRef.current = {
+            itemId: match.item.id,
+            seconds: match.seekSeconds,
+            autoPlay: true,
+          };
+          setMotionNotice({
+            event: targetEvent,
+            matched: true,
+            seekSeconds: match.seekSeconds,
+            fileName: match.item.fileName,
+          });
+          setDateFilter(match.item.dateKey);
+          if (selectedIdRef.current === match.item.id && videoRef.current && videoRef.current.readyState >= 1) {
+            pendingSeekRef.current = null;
+            applySeekNow(match.seekSeconds, true);
+          } else {
+            setSelectedId(match.item.id);
+          }
+          playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+        } else {
+          pendingJumpEventRef.current = null;
+          setMotionNotice({event: targetEvent, matched: false});
+          playerSectionRef.current?.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+        }
+      })
+      .catch(() => {
+        if (cancelled) return;
+        pendingJumpEventRef.current = null;
+        setMotionNotice({event: targetEvent, matched: false});
+      })
+      .finally(() => {
+        if (!cancelled) {
+          onConsumeInitialMotionEvent?.();
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [applySeekNow, initialMotionEvent, onConsumeInitialMotionEvent, onFetchRecordings]);
 
   const getPreferredZoomCenterMin = useCallback((): number => {
     if (activeMotionEvent && getLocalDateKey(activeMotionEvent.timestamp) === timelineDateKey) {

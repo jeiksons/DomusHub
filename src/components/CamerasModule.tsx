@@ -2294,18 +2294,22 @@ export function CamerasModule({
                     </select>
                   </label>
                 )}
-                {onViewRecordings && (
+                {(onOpenMotionInTimeline || onViewRecordings) && (
                   <button
                     type="button"
                     onClick={() => {
-                      const camId = previewMotionEvent.cameraId;
+                      const target = previewMotionEvent;
                       setPreviewMotionEvent(null);
-                      onViewRecordings(camId);
+                      if (onOpenMotionInTimeline) {
+                        onOpenMotionInTimeline(target);
+                      } else {
+                        onViewRecordings?.(target.cameraId);
+                      }
                     }}
                     className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-3 py-1.5 font-medium text-slate-900 hover:bg-white"
                   >
                     <Film className="h-3.5 w-3.5" />
-                    Ver Gravações
+                    Ver Vídeo
                   </button>
                 )}
                 <button
