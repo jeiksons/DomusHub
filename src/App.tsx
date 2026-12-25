@@ -4,6 +4,7 @@ import {ClimateModule} from './components/ClimateModule';
 import {FastApiServerModule} from './components/FastApiServerModule';
 import {LightingModule} from './components/LightingModule';
 import {MediaModule} from './components/MediaModule';
+import {OfflineIndicator} from './components/OfflineIndicator';
 import {OverviewModule} from './components/OverviewModule';
 import {RecordingsModule} from './components/RecordingsModule';
 import {RoutinesModule} from './components/RoutinesModule';
@@ -418,6 +419,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }

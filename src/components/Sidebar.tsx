@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import type {ConnectionStatus} from '../hooks/useHubConnection';
 import type {NavSection} from '../types/hub';
+import {PWAInstallButton} from './PWAInstallButton';
 
 interface SidebarProps {
   activeSection: NavSection;
@@ -123,6 +124,8 @@ export function Sidebar({
             <span className={`h-2 w-2 rounded-full shrink-0 ${statusColor}`} aria-hidden="true" />
             <span className="truncate">{statusLabel}</span>
           </div>
+
+          <PWAInstallButton />
 
           <button
             type="button"
