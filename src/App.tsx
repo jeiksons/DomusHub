@@ -55,6 +55,8 @@ export default function App() {
     sendClimateCommand,
     addClimateDevice,
     deleteClimateDevice,
+    getClimateSuggestedSubnet,
+    scanClimateOnLan,
     sendLightingCommand,
     addLightingDevice,
     deleteLightingDevice,
@@ -266,6 +268,8 @@ export default function App() {
                   onCommand={sendClimateCommand}
                   onAddDevice={addClimateDevice}
                   onDeleteDevice={deleteClimateDevice}
+                  onGetSuggestedSubnet={getClimateSuggestedSubnet}
+                  onScanNetwork={scanClimateOnLan}
                 />
               )}
 

@@ -2,6 +2,7 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 import type {
   CacheCleanupResponse,
   CameraScanResult,
+  ClimateScanResponse,
   EmapCameraPin,
   HubState,
   MosaicLayout,
@@ -171,6 +172,29 @@ export function useHubConnection(customBaseUrl: string) {
   const deleteClimateDevice = useCallback(
     (id: string) => sendRest(id, `/api/climate/${id}`, 'DELETE'),
     [sendRest],
+  );
+
+  const getClimateSuggestedSubnet = useCallback(async (): Promise<string> => {
+    const res = await fetch(buildHttpUrl('/api/climate/subnet'));
+    if (!res.ok) return '192.168.0';
+    const data = (await res.json()) as {subnet?: string};
+    return data.subnet || '192.168.0';
+  }, [buildHttpUrl]);
+
+  const scanClimateOnLan = useCallback(
+    async (subnet?: string): Promise<ClimateScanResponse> => {
+      const res = await fetch(buildHttpUrl('/api/climate/scan'), {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(subnet ? {subnet} : {}),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error((err as {error?: string}).error || `Erro HTTP ${res.status}`);
+      }
+      return (await res.json()) as ClimateScanResponse;
+    },
+    [buildHttpUrl],
   );
 
   const sendLightingCommand = useCallback(
@@ -765,6 +789,8 @@ export function useHubConnection(customBaseUrl: string) {
     sendClimateCommand,
     addClimateDevice,
     deleteClimateDevice,
+    getClimateSuggestedSubnet,
+    scanClimateOnLan,
     sendLightingCommand,
     addLightingDevice,
     deleteLightingDevice,

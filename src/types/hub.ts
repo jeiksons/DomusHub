@@ -20,6 +20,26 @@ export interface ClimateDevice {
   updatedAt: string;
 }
 
+export interface ClimateScanResult {
+  ip: string;
+  port: number;
+  latencyMs: number;
+  protocol: ClimateProtocol;
+  brand: string;
+  suggestedName: string;
+  endpoint: string;
+  mac?: string;
+  note?: string;
+  alreadyAdded: boolean;
+}
+
+export interface ClimateScanResponse {
+  subnet: string;
+  scannedAt: string;
+  durationMs: number;
+  found: ClimateScanResult[];
+}
+
 export type LightingProtocol = 'Tuya LAN' | 'MQTT' | 'Tasmota' | 'ESP32';
 export type LightingKind = 'light' | 'outlet';
 

@@ -1,5 +1,6 @@
 import {execFile, spawn, type ChildProcess} from 'child_process';
 import crypto from 'crypto';
+import dgram from 'dgram';
 import express from 'express';
 import fs from 'fs';
 import http from 'http';
@@ -13,6 +14,7 @@ import type {
   CameraRecordingHealth,
   CameraStorageUsage,
   ClimateDevice,
+  ClimateScanResult,
   DetectedStorageDisk,
   EmapCameraPin,
   EmapFloor,
@@ -2762,6 +2764,337 @@ function probeTcpPort(ip: string, port: number, timeoutMs = 450): Promise<number
   });
 }
 
+function getBroadlinkDeviceLabel(devType: number): string {
+  const labels: Record<number, string> = {
+    0x2712: 'Broadlink RM2',
+    0x272a: 'Broadlink RM2 Pro Plus',
+    0x2737: 'Broadlink RM3 Mini',
+    0x273d: 'Broadlink RM Pro Phicomm',
+    0x27a9: 'Broadlink RM2 Pro Plus R2',
+    0x27c2: 'Broadlink RM3 Mini',
+    0x27d1: 'Broadlink RM3 Mini',
+    0x520b: 'Broadlink RM4C Mini',
+    0x520c: 'Broadlink RM4 Mini',
+    0x520d: 'Broadlink RM4C Mini',
+    0x5213: 'Broadlink RM4 Mate',
+    0x5216: 'Broadlink RM4 Mini',
+    0x5f36: 'Broadlink RM4 Mini',
+    0x6026: 'Broadlink RM4 Pro',
+    0x61a2: 'Broadlink RM4 Pro',
+    0x649b: 'Broadlink RM4 Pro',
+    0x6539: 'Broadlink RM4C Mini',
+    0x653a: 'Broadlink RM4 Mini',
+  };
+  return labels[devType] ?? `Broadlink IR (0x${devType.toString(16)})`;
+}
+
+function detectLocalIpv4Address(subnetPrefix: string): string {
+  const nets = os.networkInterfaces();
+  let fallback = '0.0.0.0';
+  for (const entries of Object.values(nets)) {
+    if (!entries) continue;
+    for (const entry of entries) {
+      if (entry.family !== 'IPv4' || entry.internal) continue;
+      if (entry.address.startsWith(`${subnetPrefix}.`)) {
+        return entry.address;
+      }
+      if (fallback === '0.0.0.0') {
+        fallback = entry.address;
+      }
+    }
+  }
+  return fallback;
+}
+
+function discoverBroadlinkUdp(
+  subnetPrefix: string,
+  timeoutMs = 1400,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+    const startedAt = Date.now();
+    let closed = false;
+    let socket: dgram.Socket | null = null;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      socket = dgram.createSocket({type: 'udp4', reuseAddr: true});
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    socket.on('error', () => {
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      if (!msg || msg.length < 0x40) return;
+      const key = `${rinfo.address}:80`;
+      if (found.has(key)) return;
+
+      const devType = msg.readUInt16LE(0x34);
+      const macBytes = Array.from(msg.subarray(0x3a, 0x40)).reverse();
+      const mac = macBytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+      const label = getBroadlinkDeviceLabel(devType);
+
+      let deviceName = label;
+      if (msg.length > 0x40) {
+        const rawName = msg.subarray(0x40).toString('utf8').split('\0')[0]?.trim();
+        if (rawName && /^[\x20-\x7E\u00C0-\u00FF]+$/.test(rawName)) {
+          deviceName = `${rawName} (${label})`;
+        }
+      }
+
+      found.set(key, {
+        ip: rinfo.address,
+        port: 80,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        protocol: 'Broadlink IR',
+        brand: label,
+        suggestedName: deviceName,
+        endpoint: `broadlink://${rinfo.address}:80`,
+        mac,
+        note: `Dispositivo Broadlink IR detectado via UDP 80 (tipo 0x${devType.toString(16)})`,
+      });
+    });
+
+    socket.bind(0, () => {
+      if (!socket || closed) return;
+      try {
+        socket.setBroadcast(true);
+        const addr = socket.address();
+        const localPort = typeof addr === 'object' && addr ? addr.port : 0;
+        const localIp = detectLocalIpv4Address(subnetPrefix);
+        const ipOctets = localIp.split('.').map((o) => Number(o) || 0);
+
+        const packet = Buffer.alloc(0x30, 0);
+        const now = new Date();
+        const tzOffset = -now.getTimezoneOffset() / 60;
+        packet.writeInt32LE(tzOffset, 0x08);
+        packet.writeUInt16LE(now.getFullYear(), 0x0c);
+        packet[0x0e] = now.getMinutes();
+        packet[0x0f] = now.getHours();
+        packet[0x10] = now.getFullYear() - 2000;
+        packet[0x11] = now.getDay() === 0 ? 7 : now.getDay();
+        packet[0x12] = now.getDate();
+        packet[0x13] = now.getMonth() + 1;
+        packet[0x18] = ipOctets[0] ?? 0;
+        packet[0x19] = ipOctets[1] ?? 0;
+        packet[0x1a] = ipOctets[2] ?? 0;
+        packet[0x1b] = ipOctets[3] ?? 0;
+        packet.writeUInt16LE(localPort, 0x1c);
+        packet[0x26] = 0x06;
+
+        let checksum = 0xbeaf;
+        for (let i = 0; i < packet.length; i++) {
+          checksum = (checksum + packet[i]) & 0xffff;
+        }
+        packet.writeUInt16LE(checksum, 0x20);
+
+        const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
+        for (const target of targets) {
+          socket.send(packet, 0, packet.length, 80, target, () => {
+            // ignore broadcast send errors on isolated interfaces
+          });
+        }
+      } catch {
+        // ignore setup errors and finish after timeout
+      }
+      timer = setTimeout(finish, timeoutMs);
+    });
+  });
+}
+
+function discoverGreeUdp(
+  subnetPrefix: string,
+  timeoutMs = 1400,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+    const startedAt = Date.now();
+    let closed = false;
+    let socket: dgram.Socket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    try {
+      socket = dgram.createSocket({type: 'udp4', reuseAddr: true});
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    socket.on('error', () => {
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      const key = `${rinfo.address}:7000`;
+      if (found.has(key)) return;
+      try {
+        const text = msg.toString('utf8').trim();
+        const parsed = JSON.parse(text) as {t?: string; cid?: string; mac?: string; pack?: string};
+        if (parsed.t !== 'pack') return;
+        const mac = typeof parsed.cid === 'string' && parsed.cid
+          ? parsed.cid
+          : typeof parsed.mac === 'string'
+            ? parsed.mac
+            : undefined;
+        found.set(key, {
+          ip: rinfo.address,
+          port: 7000,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          protocol: 'Tuya LAN',
+          brand: 'Gree AC',
+          suggestedName: `Ar-Condicionado Gree (${rinfo.address.split('.')[3]})`,
+          endpoint: `gree://${rinfo.address}:7000`,
+          mac,
+          note: 'Resposta direta ao broadcast Gree (UDP 7000)',
+        });
+      } catch {
+        // ignore non-JSON UDP packets
+      }
+    });
+
+    socket.bind(0, () => {
+      if (!socket || closed) return;
+      try {
+        socket.setBroadcast(true);
+        const payload = Buffer.from(JSON.stringify({t: 'scan'}));
+        const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
+        for (const target of targets) {
+          socket.send(payload, 0, payload.length, 7000, target, () => {
+            // ignore broadcast send errors
+          });
+        }
+      } catch {
+        // ignore setup errors
+      }
+      timer = setTimeout(finish, timeoutMs);
+    });
+  });
+}
+
+async function scanLanForClimateDevices(
+  subnetPrefix: string,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  const tcpProfiles: Array<{
+    port: number;
+    protocol: ClimateScanResult['protocol'];
+    brand: string;
+    suggestedPrefix: string;
+    endpointScheme: string;
+    note: string;
+  }> = [
+    {
+      port: 6668,
+      protocol: 'Tuya LAN',
+      brand: 'Tuya / Smart Life AC ou Controle IR',
+      suggestedPrefix: 'AC Tuya',
+      endpointScheme: 'tuya',
+      note: 'Porta TCP 6668 aberta (protocolo local Tuya / Smart Life).',
+    },
+    {
+      port: 6444,
+      protocol: 'Tuya LAN',
+      brand: 'Midea / Springer / Carrier / Comfee',
+      suggestedPrefix: 'AC Midea',
+      endpointScheme: 'midea',
+      note: 'Porta TCP 6444 aberta (ar-condicionado Midea/Springer/Carrier).',
+    },
+    {
+      port: 2878,
+      protocol: 'SmartThings API',
+      brand: 'Samsung Smart AC',
+      suggestedPrefix: 'AC Samsung',
+      endpointScheme: 'samsung',
+      note: 'Porta TCP 2878 aberta (API local Samsung Smart AC).',
+    },
+  ];
+
+  const udpPromise = Promise.all([
+    discoverBroadlinkUdp(subnetPrefix, 1400),
+    discoverGreeUdp(subnetPrefix, 1400),
+  ]);
+
+  const foundMap = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+  const hostsBatchSize = 42;
+
+  for (let startHost = 1; startHost <= 254; startHost += hostsBatchSize) {
+    const endHost = Math.min(254, startHost + hostsBatchSize - 1);
+    const probes: Array<Promise<Omit<ClimateScanResult, 'alreadyAdded'> | null>> = [];
+    for (let host = startHost; host <= endHost; host++) {
+      const ip = `${subnetPrefix}.${host}`;
+      for (const profile of tcpProfiles) {
+        probes.push(
+          probeTcpPort(ip, profile.port, 350).then((latencyMs) => {
+            if (latencyMs === null) return null;
+            return {
+              ip,
+              port: profile.port,
+              latencyMs,
+              protocol: profile.protocol,
+              brand: profile.brand,
+              suggestedName: `${profile.suggestedPrefix} (${host})`,
+              endpoint: `${profile.endpointScheme}://${ip}:${profile.port}`,
+              note: profile.note,
+            };
+          }),
+        );
+      }
+    }
+    const batchResults = await Promise.all(probes);
+    for (const item of batchResults) {
+      if (item) {
+        foundMap.set(`${item.ip}:${item.port}`, item);
+      }
+    }
+  }
+
+  const [broadlinkHits, greeHits] = await udpPromise;
+  for (const hit of [...broadlinkHits, ...greeHits]) {
+    const key = `${hit.ip}:${hit.port}`;
+    if (!foundMap.has(key)) {
+      foundMap.set(key, hit);
+    }
+  }
+
+  return Array.from(foundMap.values()).sort((a, b) => {
+    const octA = Number(a.ip.split('.')[3]) || 0;
+    const octB = Number(b.ip.split('.')[3]) || 0;
+    return octA - octB || a.latencyMs - b.latencyMs || a.port - b.port;
+  });
+}
+
 async function scanLanForRtspCameras(subnetPrefix: string): Promise<Array<{ip: string; port: number; latencyMs: number}>> {
   const ports = [554, 8554];
   const targets: Array<{ip: string; port: number}> = [];
@@ -3545,6 +3878,44 @@ async function startServer(): Promise<void> {
   });
 
   // Climate module
+  app.get('/api/climate/subnet', (_req, res) => {
+    res.json({subnet: detectLocalSubnet()});
+  });
+
+  app.post('/api/climate/scan', async (req, res) => {
+    const requested = typeof req.body?.subnet === 'string' ? req.body.subnet.trim() : '';
+    const subnet = requested ? requested.replace(/\.0\/24$/, '').replace(/\.$/, '') : detectLocalSubnet();
+
+    if (!isValidSubnetPrefix(subnet)) {
+      res.status(400).json({error: 'Sub-rede inválida. Use o formato 192.168.0'});
+      return;
+    }
+
+    const started = Date.now();
+    const hits = await scanLanForClimateDevices(subnet);
+    const existingEndpoints = hubState.climate.map((d) => d.endpoint);
+    const found: ClimateScanResult[] = hits.map((hit) => ({
+      ...hit,
+      alreadyAdded: existingEndpoints.some((ep) => ep.includes(hit.ip)),
+    }));
+    const durationMs = Date.now() - started;
+
+    const log = appendLog(
+      'Clima',
+      'Scanner LAN',
+      `Varredura de ar-condicionados em ${subnet}.0/24 concluída: ${found.length} dispositivo(s)`,
+      `${durationMs} ms · Tuya 6668, Midea 6444, Samsung 2878, Gree UDP 7000, Broadlink UDP 80`,
+    );
+    broadcastStateUpdate(log);
+
+    res.json({
+      subnet,
+      scannedAt: nowIso(),
+      durationMs,
+      found,
+    });
+  });
+
   app.post('/api/climate/:id/command', (req, res) => {
     const updated = applyClimateCommand(req.params.id, req.body ?? {});
     if (!updated) {

@@ -1,6 +1,27 @@
-import {Droplets, Fan, Minus, Plus, Power, Radio, Snowflake, Trash2, Wind, X} from 'lucide-react';
-import {useState} from 'react';
-import type {ClimateDevice, ClimateMode, ClimateProtocol, FanSpeed} from '../types/hub';
+import {
+  Check,
+  Droplets,
+  Fan,
+  Loader2,
+  Minus,
+  Plus,
+  Power,
+  Radar,
+  Radio,
+  Snowflake,
+  Trash2,
+  Wind,
+  X,
+} from 'lucide-react';
+import {useEffect, useState} from 'react';
+import type {
+  ClimateDevice,
+  ClimateMode,
+  ClimateProtocol,
+  ClimateScanResponse,
+  ClimateScanResult,
+  FanSpeed,
+} from '../types/hub';
 
 interface ClimateModuleProps {
   devices: ClimateDevice[];
@@ -16,6 +37,8 @@ interface ClimateModuleProps {
     endpoint: string;
   }) => Promise<void>;
   onDeleteDevice: (id: string) => void;
+  onGetSuggestedSubnet?: () => Promise<string>;
+  onScanNetwork?: (subnet?: string) => Promise<ClimateScanResponse>;
 }
 
 const MODE_OPTIONS: Array<{value: ClimateMode; label: string; icon: typeof Snowflake}> = [
@@ -47,11 +70,57 @@ export function ClimateModule({
   onCommand,
   onAddDevice,
   onDeleteDevice,
+  onGetSuggestedSubnet,
+  onScanNetwork,
 }: ClimateModuleProps) {
   const [name, setName] = useState('');
   const [room, setRoom] = useState('Quarto Hóspedes');
   const [protocol, setProtocol] = useState<ClimateProtocol>('Tuya LAN');
   const [endpoint, setEndpoint] = useState('192.168.1.56 · id=bf01a2c3');
+
+  // LAN AC Scanner state
+  const [showScanner, setShowScanner] = useState(false);
+  const [subnetInput, setSubnetInput] = useState('192.168.0');
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [scanResult, setScanResult] = useState<ClimateScanResponse | null>(null);
+
+  useEffect(() => {
+    if (!showScanner || !onGetSuggestedSubnet) return;
+    let cancelled = false;
+    onGetSuggestedSubnet()
+      .then((subnet) => {
+        if (!cancelled && subnet) setSubnetInput(subnet);
+      })
+      .catch(() => {
+        // keep default subnet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [onGetSuggestedSubnet, showScanner]);
+
+  const handleRunScan = async () => {
+    if (!onScanNetwork || scanning) return;
+    setScanning(true);
+    setScanError(null);
+    try {
+      const res = await onScanNetwork(subnetInput.trim() || undefined);
+      setScanResult(res);
+      setSubnetInput(res.subnet);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Falha ao escanear a rede.');
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleUseScanResult = (hit: ClimateScanResult) => {
+    setName(hit.suggestedName);
+    setProtocol(hit.protocol);
+    setEndpoint(hit.endpoint);
+    onOpenAddModal();
+  };
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -68,7 +137,7 @@ export function ClimateModule({
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
             Módulo Clima
@@ -77,24 +146,215 @@ export function ClimateModule({
             Controle local e em nuvem via SmartThings API, Tuya LAN e transmissores Broadlink IR.
           </p>
         </div>
-        <div className="text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
-          {devices.filter((d) => d.power).length} de {devices.length} unidades ativas
+        <div className="flex flex-wrap items-center gap-2.5">
+          {onScanNetwork && (
+            <button
+              type="button"
+              onClick={() => setShowScanner((prev) => !prev)}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                showScanner
+                  ? 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Radar className="h-3.5 w-3.5" />
+              Escanear Rede
+            </button>
+          )}
+          <div className="text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
+            {devices.filter((d) => d.power).length} de {devices.length} unidades ativas
+          </div>
         </div>
       </div>
+
+      {/* Scanner de Ar-Condicionados na Rede Local */}
+      {showScanner && onScanNetwork && (
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <Radar className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Buscar Ar-Condicionados na Rede Local
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Procura por Tuya LAN (6668), Midea/Springer/Carrier (6444), Samsung (2878), Gree
+                  (UDP 7000) e Broadlink IR (UDP 80).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
+                <input
+                  type="text"
+                  value={subnetInput}
+                  onChange={(e) => setSubnetInput(e.target.value)}
+                  placeholder="192.168.0"
+                  aria-label="Prefixo da sub-rede"
+                  className="w-28 bg-transparent px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:outline-none dark:text-slate-100"
+                />
+                <span className="border-l border-slate-200 px-2 font-mono text-[11px] text-slate-400 dark:border-slate-700">
+                  .0/24
+                </span>
+              </div>
+
+              <button
+                type="button"
+                disabled={scanning}
+                onClick={handleRunScan}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+              >
+                {scanning ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Escaneando...
+                  </>
+                ) : (
+                  <>
+                    <Radar className="h-3.5 w-3.5" />
+                    Escanear agora
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowScanner(false)}
+                aria-label="Fechar scanner"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-5">
+            {scanError && (
+              <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-300">
+                {scanError}
+              </div>
+            )}
+
+            {!scanResult && !scanning && !scanError && (
+              <p className="text-center text-xs text-slate-500 dark:text-slate-400">
+                Confirme sua sub-rede acima (ex.: <span className="font-mono">192.168.0</span>) e
+                clique em <strong>Escanear agora</strong> para descobrir aparelhos disponíveis.
+              </p>
+            )}
+
+            {scanning && (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-600 dark:text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-sky-600 dark:text-sky-400" />
+                Verificando endereços em <span className="font-mono">{subnetInput}.0/24</span>...
+              </div>
+            )}
+
+            {scanResult && !scanning && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-mono tabular-nums">
+                    {scanResult.found.length} dispositivo(s) encontrado(s) em {scanResult.subnet}.0/24
+                    · {scanResult.durationMs} ms
+                  </span>
+                </div>
+
+                {scanResult.found.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                    Nenhum ar-condicionado ou controle IR respondeu nessa faixa de rede. Aparelhos
+                    que usam apenas nuvem (como SmartThings mais novos ou LG ThinQ) não aparecem no
+                    scanner local — você pode cadastrá-los manualmente pelo botão{' '}
+                    <button
+                      type="button"
+                      onClick={onOpenAddModal}
+                      className="font-semibold text-slate-900 underline dark:text-slate-100"
+                    >
+                      Adicionar Ar-Condicionado
+                    </button>
+                    .
+                  </div>
+                ) : (
+                  <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                    {scanResult.found.map((hit) => {
+                      const alreadyRegistered =
+                        hit.alreadyAdded || devices.some((d) => d.endpoint.includes(hit.ip));
+                      return (
+                        <div
+                          key={`${hit.ip}:${hit.port}`}
+                          className="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                {hit.suggestedName}
+                              </span>
+                              <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-950/60 dark:text-sky-300">
+                                {hit.brand}
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+                                {hit.ip}:{hit.port} · {hit.latencyMs} ms
+                              </span>
+                            </div>
+                            {hit.note && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {hit.note}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="shrink-0">
+                            {alreadyRegistered ? (
+                              <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300">
+                                <Check className="h-3.5 w-3.5" />
+                                Já cadastrado
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleUseScanResult(hit)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                              >
+                                <Plus className="h-3.5 w-3.5" />
+                                Adicionar
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {devices.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
           <p className="text-sm font-medium text-slate-900 dark:text-slate-100">
             Nenhum ar-condicionado cadastrado.
           </p>
-          <button
-            type="button"
-            onClick={onOpenAddModal}
-            className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white dark:bg-slate-100 dark:text-slate-900"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            Adicionar Ar-Condicionado
-          </button>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            {onScanNetwork && (
+              <button
+                type="button"
+                onClick={() => setShowScanner(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                Escanear Rede
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onOpenAddModal}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white dark:bg-slate-100 dark:text-slate-900"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Adicionar Ar-Condicionado
+            </button>
+          </div>
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2 xl:grid-cols-3">
@@ -294,7 +554,21 @@ export function ClimateModule({
               </button>
             </div>
 
-            <form onSubmit={handleCreate} className="mt-5 space-y-4">
+            {onScanNetwork && (
+              <button
+                type="button"
+                onClick={() => {
+                  onCloseAddModal();
+                  setShowScanner(true);
+                }}
+                className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+              >
+                <Radar className="h-3.5 w-3.5" />
+                Procurar automaticamente na rede local
+              </button>
+            )}
+
+            <form onSubmit={handleCreate} className="mt-4 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                   Nome do aparelho
