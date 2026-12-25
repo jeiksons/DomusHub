@@ -959,10 +959,61 @@ function stopCameraRecorder(camId: string): void {
   recorderMetas.delete(camId);
 }
 
+let isShuttingDown = false;
+
 function stopAllRecorders(): void {
   for (const camId of new Set([...activeRecorders.keys(), ...recorderMetas.keys()])) {
     stopCameraRecorder(camId);
   }
+}
+
+async function stopAllRecordersGracefully(timeoutMs = 3500): Promise<void> {
+  isShuttingDown = true;
+  const procsToWait: Array<ReturnType<typeof spawn>> = [];
+  for (const camId of new Set([...activeRecorders.keys(), ...recorderMetas.keys()])) {
+    clearRecorderTimer(camId);
+    const proc = activeRecorders.get(camId);
+    if (proc) {
+      activeRecorders.delete(camId);
+      procsToWait.push(proc);
+    }
+    recorderMetas.delete(camId);
+  }
+  if (procsToWait.length === 0) return;
+
+  await Promise.all(
+    procsToWait.map(
+      (proc) =>
+        new Promise<void>((resolve) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) {
+            resolve();
+            return;
+          }
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // ignore
+            }
+            finish();
+          }, timeoutMs);
+          proc.once('exit', finish);
+          proc.once('error', finish);
+          try {
+            proc.kill('SIGTERM');
+          } catch {
+            finish();
+          }
+        }),
+    ),
+  );
 }
 
 function decodeSafe(val: string): string {
@@ -1351,6 +1402,7 @@ function getLatestCameraRecordingStat(camId: string): {size: number; mtimeMs: nu
 }
 
 function scheduleRecorderRestart(camId: string, reason?: string): void {
+  if (isShuttingDown) return;
   const currentCam = hubState.cameras.find((c) => c.id === camId);
   const normalizedUrl = currentCam ? normalizeRtspUrl(currentCam.rtspUrl) : '';
   const shouldKeepRecording =
@@ -1390,6 +1442,7 @@ function scheduleRecorderRestart(camId: string, reason?: string): void {
 }
 
 function syncCameraRecorder(cam: CameraDevice): void {
+  if (isShuttingDown) return;
   const normalizedUrl = normalizeRtspUrl(cam.rtspUrl);
   const shouldRecord = cam.recording && isValidRtspUrl(normalizedUrl) && !cam.rtspUrl.includes('****');
   if (!shouldRecord) {
@@ -1451,8 +1504,14 @@ function syncCameraRecorder(cam: CameraDevice): void {
       normalizedUrl,
       '-c',
       'copy',
+      '-flush_packets',
+      '1',
       '-f',
       'segment',
+      '-segment_format',
+      'mp4',
+      '-segment_format_options',
+      'movflags=frag_keyframe+empty_moov+default_base_moof',
       '-segment_time',
       String(segSeconds),
       '-segment_atclocktime',
@@ -1504,6 +1563,7 @@ function syncCameraRecorder(cam: CameraDevice): void {
 }
 
 function runRecorderWatchdog(): void {
+  if (isShuttingDown) return;
   const now = Date.now();
   let healthChanged = false;
   for (const cam of hubState.cameras) {
@@ -5199,17 +5259,21 @@ async function startServer(): Promise<void> {
     }
   }, 5 * 60 * 1000);
 
-  process.on('SIGINT', () => {
+  const handleShutdown = async (signal: string) => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+    console.log(`[server] ${signal} recebido — finalizando gravações com segurança...`);
     stopAllLiveStreams();
-    stopAllRecorders();
     stopAllMotionDetectors();
+    await stopAllRecordersGracefully(3500);
     process.exit(0);
+  };
+
+  process.on('SIGINT', () => {
+    void handleShutdown('SIGINT');
   });
   process.on('SIGTERM', () => {
-    stopAllLiveStreams();
-    stopAllRecorders();
-    stopAllMotionDetectors();
-    process.exit(0);
+    void handleShutdown('SIGTERM');
   });
 
   for (const cam of hubState.cameras) {
