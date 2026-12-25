@@ -255,41 +255,53 @@ export function useHubConnection(customBaseUrl: string) {
       if (!res.ok) return {configured: false};
       const ct = res.headers.get('content-type') || '';
       if (!ct.includes('application/json')) return {configured: false};
-      const data = (await res.json()) as {configured?: boolean};
-      return {configured: Boolean(data.configured)};
+      const data = (await res.json()) as SmartThingsStatusResponse;
+      return {
+        configured: Boolean(data.configured),
+        envPath: data.envPath,
+        source: data.source,
+      };
     } catch {
       return {configured: false};
     }
   }, [buildHttpUrl]);
 
-  const fetchSmartThingsDevices = useCallback(async (): Promise<SmartThingsDevicesResponse> => {
-    let res: Response;
-    try {
-      res = await fetch(buildHttpUrl('/api/climate/smartthings/devices'));
-    } catch {
-      throw new Error('Não foi possível conectar ao servidor DomusHub para consultar o SmartThings.');
-    }
-    const text = await res.text().catch(() => '');
-    let parsed: (Partial<SmartThingsDevicesResponse> & {error?: string}) | null = null;
-    if (text) {
+  const fetchSmartThingsDevices = useCallback(
+    async (showAll = false): Promise<SmartThingsDevicesResponse> => {
+      let res: Response;
+      const qs = showAll ? '?all=1' : '';
       try {
-        parsed = JSON.parse(text) as Partial<SmartThingsDevicesResponse> & {error?: string};
+        res = await fetch(buildHttpUrl(`/api/climate/smartthings/devices${qs}`));
       } catch {
-        parsed = null;
+        throw new Error(
+          'Não foi possível conectar ao servidor DomusHub para consultar o SmartThings.',
+        );
       }
-    }
-    if (!res.ok) {
-      if (parsed?.error) throw new Error(parsed.error);
-      if (res.status === 404) {
-        throw new Error('Rota SmartThings não encontrada neste servidor. Atualize e reinicie o DomusHub.');
+      const text = await res.text().catch(() => '');
+      let parsed: (Partial<SmartThingsDevicesResponse> & {error?: string}) | null = null;
+      if (text) {
+        try {
+          parsed = JSON.parse(text) as Partial<SmartThingsDevicesResponse> & {error?: string};
+        } catch {
+          parsed = null;
+        }
       }
-      throw new Error(`Erro HTTP ${res.status} ao consultar o SmartThings.`);
-    }
-    if (!parsed || !Array.isArray(parsed.devices)) {
-      throw new Error('Resposta inválida ao listar aparelhos do SmartThings.');
-    }
-    return parsed as SmartThingsDevicesResponse;
-  }, [buildHttpUrl]);
+      if (!res.ok) {
+        if (parsed?.error) throw new Error(parsed.error);
+        if (res.status === 404) {
+          throw new Error(
+            'Rota SmartThings não encontrada neste servidor. Atualize e reinicie o DomusHub.',
+          );
+        }
+        throw new Error(`Erro HTTP ${res.status} ao consultar o SmartThings.`);
+      }
+      if (!parsed || !Array.isArray(parsed.devices)) {
+        throw new Error('Resposta inválida ao listar aparelhos do SmartThings.');
+      }
+      return parsed as SmartThingsDevicesResponse;
+    },
+    [buildHttpUrl],
+  );
 
   const syncSmartThingsDevices = useCallback(async (): Promise<{synced: number; total: number}> => {
     const res = await fetch(buildHttpUrl('/api/climate/smartthings/sync'), {method: 'POST'});

@@ -42,6 +42,8 @@ export interface ClimateScanResponse {
 
 export interface SmartThingsStatusResponse {
   configured: boolean;
+  envPath?: string;
+  source?: 'env' | 'file' | 'none';
 }
 
 export interface SmartThingsDiscoveredDevice {
@@ -69,6 +71,8 @@ export interface SmartThingsDiscoveredDevice {
 export interface SmartThingsDevicesResponse {
   configured: boolean;
   devices: SmartThingsDiscoveredDevice[];
+  totalAccountDevices?: number;
+  showingAll?: boolean;
   fetchedAt: string;
 }
 

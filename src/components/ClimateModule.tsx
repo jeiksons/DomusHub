@@ -45,7 +45,7 @@ interface ClimateModuleProps {
   onGetSuggestedSubnet?: () => Promise<string>;
   onScanNetwork?: (subnet?: string) => Promise<ClimateScanResponse>;
   onGetSmartThingsStatus?: () => Promise<SmartThingsStatusResponse>;
-  onFetchSmartThingsDevices?: () => Promise<SmartThingsDevicesResponse>;
+  onFetchSmartThingsDevices?: (showAll?: boolean) => Promise<SmartThingsDevicesResponse>;
   onSyncSmartThingsDevices?: () => Promise<{synced: number; total: number}>;
 }
 
@@ -99,6 +99,9 @@ export function ClimateModule({
   // Samsung SmartThings API state
   const [showSmartThings, setShowSmartThings] = useState(false);
   const [stConfigured, setStConfigured] = useState<boolean | null>(null);
+  const [stEnvPath, setStEnvPath] = useState<string>('');
+  const [stTotalAccount, setStTotalAccount] = useState<number>(0);
+  const [stShowingAll, setStShowingAll] = useState<boolean>(false);
   const [stLoading, setStLoading] = useState(false);
   const [stSyncing, setStSyncing] = useState(false);
   const [stError, setStError] = useState<string | null>(null);
@@ -145,7 +148,7 @@ export function ClimateModule({
     onOpenAddModal();
   };
 
-  const loadSmartThingsDevices = async () => {
+  const loadSmartThingsDevices = async (showAll = false) => {
     if (!onGetSmartThingsStatus || !onFetchSmartThingsDevices) return;
     setStLoading(true);
     setStError(null);
@@ -153,12 +156,16 @@ export function ClimateModule({
     try {
       const status = await onGetSmartThingsStatus();
       setStConfigured(status.configured);
+      setStEnvPath(status.envPath || '~/domushub-app/.env');
       if (!status.configured) {
         setStDevices([]);
+        setStTotalAccount(0);
         return;
       }
-      const res = await onFetchSmartThingsDevices();
+      const res = await onFetchSmartThingsDevices(showAll);
       setStDevices(res.devices);
+      setStTotalAccount(res.totalAccountDevices ?? res.devices.length);
+      setStShowingAll(Boolean(res.showingAll));
     } catch (err) {
       setStError(err instanceof Error ? err.message : 'Erro ao consultar SmartThings.');
     } finally {
@@ -297,7 +304,7 @@ export function ClimateModule({
               <button
                 type="button"
                 disabled={stLoading}
-                onClick={loadSmartThingsDevices}
+                onClick={() => void loadSmartThingsDevices(stShowingAll)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
               >
                 {stLoading ? (
@@ -326,7 +333,19 @@ export function ClimateModule({
           <div className="p-5 space-y-3">
             {stError && (
               <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-300">
+                <strong className="font-semibold">Falha na conexão com SmartThings:</strong>{' '}
                 {stError}
+              </div>
+            )}
+
+            {!stLoading && stConfigured === true && !stError && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
+                <Check className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span>
+                  <strong className="font-semibold">Conectado ao SmartThings com sucesso.</strong>{' '}
+                  {stDevices.length} ar-condicionado(s) listado(s)
+                  {stTotalAccount > 0 ? ` (${stTotalAccount} dispositivo(s) no total na conta)` : ''}.
+                </span>
               </div>
             )}
 
@@ -358,7 +377,7 @@ export function ClimateModule({
                   </li>
                   <li>
                     No servidor Ubuntu, adicione no arquivo{' '}
-                    <span className="font-mono font-semibold">~/domushub-app/.env</span>:
+                    <span className="font-mono font-semibold">{stEnvPath || '~/domushub-app/.env'}</span>:
                     <div className="mt-1 rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100">
                       SMARTTHINGS_TOKEN=seu_token_aqui
                     </div>
@@ -388,10 +407,37 @@ export function ClimateModule({
             )}
 
             {!stLoading && stConfigured === true && stDevices.length === 0 && !stError && (
-              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
-                Nenhum ar-condicionado foi retornado pela sua conta SmartThings. Confira se o
-                aparelho aparece normalmente no aplicativo SmartThings do celular e se o token tem
-                permissão <span className="font-mono">r:devices:*</span>.
+              <div className="space-y-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                <p>
+                  {stTotalAccount > 0
+                    ? `O token funcionou (${stTotalAccount} dispositivo(s) encontrados na conta), mas nenhum foi classificado automaticamente como ar-condicionado.`
+                    : 'Nenhum ar-condicionado foi retornado pela sua conta SmartThings. Confira se o aparelho aparece no app SmartThings e se o token tem permissão r:devices:*.'}
+                </p>
+                {stTotalAccount > 0 && !stShowingAll && (
+                  <button
+                    type="button"
+                    onClick={() => void loadSmartThingsDevices(true)}
+                    className="font-semibold text-indigo-700 underline dark:text-indigo-400"
+                  >
+                    Mostrar todos os {stTotalAccount} dispositivos da conta
+                  </button>
+                )}
+              </div>
+            )}
+
+            {!stLoading && stConfigured === true && stDevices.length > 0 && !stShowingAll && stTotalAccount > stDevices.length && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  Mostrando {stDevices.length} ar-condicionado(s) de {stTotalAccount} dispositivo(s)
+                  na conta SmartThings.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void loadSmartThingsDevices(true)}
+                  className="font-medium text-indigo-700 hover:underline dark:text-indigo-400"
+                >
+                  Ver todos os {stTotalAccount}
+                </button>
               </div>
             )}
 

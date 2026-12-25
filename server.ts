@@ -4128,9 +4128,45 @@ function broadcastStateUpdate(logEntry?: HubLogEntry): void {
 }
 
 const SMARTTHINGS_API_BASE = 'https://api.smartthings.com/v1';
+const SERVER_ENV_PATH = path.resolve(__dirname, '.env');
+
+function stripEnvQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveSmartThingsToken(): {token: string; source: 'env' | 'file' | 'none'} {
+  const envVal = stripEnvQuotes(process.env.SMARTTHINGS_TOKEN || '');
+  if (envVal) return {token: envVal, source: 'env'};
+
+  try {
+    if (fs.existsSync(SERVER_ENV_PATH)) {
+      const raw = fs.readFileSync(SERVER_ENV_PATH, 'utf8').replace(/^\uFEFF/, '');
+      for (const line of raw.split(/\r?\n/)) {
+        const cleaned = line.trim();
+        if (!cleaned || cleaned.startsWith('#')) continue;
+        const match = cleaned.match(/^(?:export\s+)?SMARTTHINGS_TOKEN\s*=\s*(.*)$/);
+        if (match) {
+          const val = stripEnvQuotes(match[1]);
+          if (val) return {token: val, source: 'file'};
+        }
+      }
+    }
+  } catch {
+    // ignore file read errors
+  }
+
+  return {token: '', source: 'none'};
+}
 
 function getSmartThingsToken(): string {
-  return (process.env.SMARTTHINGS_TOKEN || '').trim();
+  return resolveSmartThingsToken().token;
 }
 
 function extractSmartThingsDeviceId(endpoint: string): string | null {
@@ -4570,18 +4606,25 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/climate/smartthings/status', (_req, res) => {
-    res.json({configured: Boolean(getSmartThingsToken())});
+    const info = resolveSmartThingsToken();
+    res.json({
+      configured: Boolean(info.token),
+      source: info.source,
+      envPath: SERVER_ENV_PATH,
+    });
   });
 
-  app.get('/api/climate/smartthings/devices', async (_req, res) => {
-    if (!getSmartThingsToken()) {
+  app.get('/api/climate/smartthings/devices', async (req, res) => {
+    const info = resolveSmartThingsToken();
+    if (!info.token) {
       res.status(412).json({
         configured: false,
-        error:
-          'SMARTTHINGS_TOKEN não está configurado no servidor (.env). Adicione seu token pessoal do SmartThings e reinicie o DomusHub.',
+        error: `SMARTTHINGS_TOKEN não encontrado no servidor (${SERVER_ENV_PATH}). Adicione SMARTTHINGS_TOKEN=seu_token nesse arquivo e reinicie o DomusHub.`,
       });
       return;
     }
+
+    const showAll = req.query.all === '1' || req.query.all === 'true';
 
     try {
       const list = await smartThingsFetch<{
@@ -4590,12 +4633,13 @@ async function startServer(): Promise<void> {
           name?: string;
           label?: string;
           roomId?: string;
+          deviceTypeName?: string;
           manufacturerName?: string;
-          ocf?: {modelNumber?: string};
+          ocf?: {modelNumber?: string; ocfDeviceType?: string};
           components?: Array<{
             id: string;
             capabilities?: Array<{id: string}>;
-            categories?: Array<{name?: string}>;
+            categories?: Array<{name?: string; categoryType?: string}>;
           }>;
         }>;
       }>('/devices');
@@ -4603,41 +4647,52 @@ async function startServer(): Promise<void> {
       const items = Array.isArray(list?.items) ? list.items : [];
       const existingEndpoints = hubState.climate.map((d) => d.endpoint || '');
 
+      const isAcDevice = (item: (typeof items)[number]): boolean => {
+        const allCaps = new Set(
+          (item.components || []).flatMap((c) => (c.capabilities || []).map((cap) => cap.id)),
+        );
+        const allCats = new Set(
+          (item.components || []).flatMap((c) => (c.categories || []).map((cat) => cat.name || '')),
+        );
+        const meta = `${item.name || ''} ${item.label || ''} ${item.deviceTypeName || ''} ${item.ocf?.ocfDeviceType || ''}`.toLowerCase();
+        return (
+          allCats.has('AirConditioner') ||
+          allCaps.has('airConditionerMode') ||
+          allCaps.has('airConditionerFanMode') ||
+          allCaps.has('thermostatCoolingSetpoint') ||
+          allCaps.has('custom.airConditionerOptionalMode') ||
+          allCaps.has('custom.airConditionerTropicalNightMode') ||
+          allCaps.has('samsungce.airConditionerLighting') ||
+          /aircondition|air-condition|ar-cond|ar cond|windfree|oic\.d\.airconditioner|split/.test(meta)
+        );
+      };
+
+      const selected = showAll ? items : items.filter(isAcDevice);
+
       const mapped = await Promise.all(
-        items
-          .filter((item) => {
-            const main = item.components?.find((c) => c.id === 'main') ?? item.components?.[0];
-            const caps = new Set((main?.capabilities || []).map((c) => c.id));
-            const cats = new Set((main?.categories || []).map((c) => c.name || ''));
-            return (
-              cats.has('AirConditioner') ||
-              caps.has('airConditionerMode') ||
-              caps.has('thermostatCoolingSetpoint') ||
-              caps.has('custom.airConditionerOptionalMode')
-            );
-          })
-          .map(async (item) => {
-            const main = item.components?.find((c) => c.id === 'main') ?? item.components?.[0];
-            const cats = new Set((main?.categories || []).map((c) => c.name || ''));
-            const status = await fetchSmartThingsDeviceStatus(item.deviceId);
-            const displayLabel = item.label || item.name || 'Ar-Condicionado Samsung';
-            return {
-              deviceId: item.deviceId,
-              name: item.name || displayLabel,
-              label: displayLabel,
-              manufacturerName: item.manufacturerName,
-              model: item.ocf?.modelNumber,
-              endpoint: `st://device/${item.deviceId}`,
-              alreadyAdded: existingEndpoints.some((ep) => ep.includes(item.deviceId)),
-              isAirConditioner: cats.has('AirConditioner') || true,
-              status: status ?? undefined,
-            };
-          }),
+        selected.map(async (item) => {
+          const acFlag = isAcDevice(item);
+          const status = acFlag ? await fetchSmartThingsDeviceStatus(item.deviceId) : null;
+          const displayLabel = item.label || item.name || 'Dispositivo Samsung';
+          return {
+            deviceId: item.deviceId,
+            name: item.name || displayLabel,
+            label: displayLabel,
+            manufacturerName: item.manufacturerName,
+            model: item.ocf?.modelNumber || item.deviceTypeName,
+            endpoint: `st://device/${item.deviceId}`,
+            alreadyAdded: existingEndpoints.some((ep) => ep.includes(item.deviceId)),
+            isAirConditioner: acFlag,
+            status: status ?? undefined,
+          };
+        }),
       );
 
       res.json({
         configured: true,
         devices: mapped,
+        totalAccountDevices: items.length,
+        showingAll: showAll,
         fetchedAt: nowIso(),
       });
     } catch (err) {
