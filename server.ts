@@ -4305,6 +4305,57 @@ async function fetchSmartThingsDeviceStatus(deviceId: string): Promise<SmartThin
   }
 }
 
+const SMARTTHINGS_HISTORY_FILE = path.join(DATA_DIR, 'smartthings_history.json');
+
+interface SmartThingsHistorySample {
+  timestamp: string;
+  powerWatts?: number;
+  energyKwh?: number;
+  deltaEnergyKwh?: number;
+  savedEnergyKwh?: number;
+  power?: boolean;
+  targetTemp?: number;
+  ambientTemp?: number;
+}
+
+function readSmartThingsHistory(): Record<string, SmartThingsHistorySample[]> {
+  try {
+    if (!fs.existsSync(SMARTTHINGS_HISTORY_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(SMARTTHINGS_HISTORY_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function recordSmartThingsHistorySample(
+  deviceId: string,
+  sample: SmartThingsHistorySample,
+): SmartThingsHistorySample[] {
+  const store = readSmartThingsHistory();
+  const list = Array.isArray(store[deviceId]) ? store[deviceId] : [];
+  const last = list[list.length - 1];
+  const minIntervalMs = 5 * 60 * 1000;
+  const shouldAppend =
+    !last ||
+    Date.now() - new Date(last.timestamp).getTime() >= minIntervalMs ||
+    last.energyKwh !== sample.energyKwh ||
+    last.power !== sample.power ||
+    last.targetTemp !== sample.targetTemp;
+
+  if (shouldAppend) {
+    list.push(sample);
+    store[deviceId] = list.slice(-720);
+    try {
+      fs.mkdirSync(DATA_DIR, {recursive: true});
+      fs.writeFileSync(SMARTTHINGS_HISTORY_FILE, JSON.stringify(store), 'utf8');
+    } catch {
+      // ignore disk write errors
+    }
+  }
+  return store[deviceId] || list;
+}
+
 function parseSmartThingsDetails(
   deviceMeta: Record<string, unknown>,
   statusRaw: unknown,
@@ -4369,6 +4420,51 @@ function parseSmartThingsDetails(
     getAttr('custom.doNotDisturb', 'doNotDisturb');
   const displayModeVal = getAttr('custom.airConditionerDisplay', 'displayMode');
 
+  // Samsung WindFree advanced toggles from SmartThings app
+  const alwaysOnVal =
+    getAttr('samsungce.alwaysOnSensing', 'alwaysOn') ??
+    getAttr('samsungce.alwaysOnSensing', 'alwaysOnSensing') ??
+    getAttr('samsungce.alwaysOnSensing', 'state');
+  const welcomeCoolingVal =
+    getAttr('samsungce.welcomeCooling', 'welcomeCoolingState') ??
+    getAttr('samsungce.welcomeCooling', 'welcomeCooling') ??
+    getAttr('samsungce.welcomeCooling', 'state') ??
+    getAttr('samsungce.welcomeCooling', 'enabled');
+  const stepCoolingVal =
+    getAttr('samsungce.stepCooling', 'operationRate') ??
+    getAttr('samsungce.stepCooling', 'stepCooling') ??
+    getAttr('samsungce.stepCooling', 'mode') ??
+    getAttr('samsungce.stepCooling', 'value') ??
+    getAttr('samsungce.stepCooling', 'step');
+  const supportedStepCoolingRaw =
+    getAttr('samsungce.stepCooling', 'supportedOperationRates') ??
+    getAttr('samsungce.stepCooling', 'supportedStepCooling') ??
+    getAttr('samsungce.stepCooling', 'supportedSteps') ??
+    getAttr('samsungce.stepCooling', 'supportedModes');
+  const powerSavingAwayVal =
+    getAttr('samsungce.powerSavingWhileAway', 'powerSaving') ??
+    getAttr('samsungce.powerSavingWhileAway', 'state') ??
+    getAttr('samsungce.powerSavingWhileAway', 'mode');
+  const energyTypeVal = getAttr('custom.energyType', 'energyType');
+  const aiEnergySavingVal =
+    getAttr('custom.energyType', 'energySavingOperation') ??
+    getAttr('samsungce.powerSavingWhileAway', 'powerSaving');
+
+  const selfCheckStatus = getAttr('samsungce.selfCheck', 'result') ??
+    getAttr('samsungce.selfCheck', 'status');
+  const selfCheckProgress = getAttr('samsungce.selfCheck', 'progress');
+  const selfCheckErrorsRaw = getAttr('samsungce.selfCheck', 'errors');
+  const selfCheck: SmartThingsDeviceDetails['selfCheck'] = capSet.has('samsungce.selfCheck')
+    ? {
+        supported: true,
+        status: typeof selfCheckStatus === 'string' ? selfCheckStatus : 'ready',
+        progress: typeof selfCheckProgress === 'number' ? selfCheckProgress : undefined,
+        errors: Array.isArray(selfCheckErrorsRaw)
+          ? selfCheckErrorsRaw.map((e) => (typeof e === 'string' ? e : JSON.stringify(e)))
+          : undefined,
+      }
+    : undefined;
+
   // Energy / Power consumption
   const pcr = getAttr('powerConsumptionReport', 'powerConsumption') as
     | {
@@ -4383,7 +4479,7 @@ function parseSmartThingsDetails(
   const meterPower = getAttr('powerMeter', 'power');
   const meterEnergy = getAttr('energyMeter', 'energy');
   const energy: SmartThingsDeviceDetails['energy'] =
-    pcr || typeof meterPower === 'number' || typeof meterEnergy === 'number'
+    pcr || typeof meterPower === 'number' || typeof meterEnergy === 'number' || capSet.has('custom.energyType')
       ? {
           powerWatts:
             typeof pcr?.power === 'number'
@@ -4407,23 +4503,30 @@ function parseSmartThingsDetails(
               : undefined,
           start: typeof pcr?.start === 'string' ? pcr.start : undefined,
           end: typeof pcr?.end === 'string' ? pcr.end : undefined,
+          aiEnergyMode:
+            aiEnergySavingVal === true ||
+            aiEnergySavingVal === 'on' ||
+            aiEnergySavingVal === 'enabled',
+          energyType: typeof energyTypeVal === 'string' ? energyTypeVal : undefined,
         }
       : undefined;
 
-  // Dust filter maintenance
+  // Dust / microfilter maintenance
   const dfStatus = getAttr('custom.dustFilter', 'dustFilterStatus');
   const dfUsage = getAttr('custom.dustFilter', 'dustFilterUsage');
   const dfCapacity = getAttr('custom.dustFilter', 'dustFilterCapacity');
+  const usagePercent =
+    typeof dfUsage === 'number' && typeof dfCapacity === 'number' && dfCapacity > 0
+      ? Math.min(100, Math.round((dfUsage / dfCapacity) * 100))
+      : undefined;
   const filter: SmartThingsDeviceDetails['filter'] =
     typeof dfStatus === 'string' || typeof dfUsage === 'number' || capSet.has('custom.dustFilter')
       ? {
           status: typeof dfStatus === 'string' ? dfStatus : undefined,
           usageHours: typeof dfUsage === 'number' ? dfUsage : undefined,
           capacityHours: typeof dfCapacity === 'number' ? dfCapacity : undefined,
-          usagePercent:
-            typeof dfUsage === 'number' && typeof dfCapacity === 'number' && dfCapacity > 0
-              ? Math.min(100, Math.round((dfUsage / dfCapacity) * 100))
-              : undefined,
+          usagePercent,
+          remainingPercent: usagePercent !== undefined ? Math.max(0, 100 - usagePercent) : undefined,
           canReset: capSet.has('custom.dustFilter'),
         }
       : undefined;
@@ -4476,6 +4579,36 @@ function parseSmartThingsDetails(
     autoClean: autoCleanVal === 'on' ? true : autoCleanVal === 'off' ? false : undefined,
     childLock: lockVal === 'locked' ? true : lockVal === 'unlocked' ? false : undefined,
     tropicalNightTemp: typeof tropicalVal === 'number' ? tropicalVal : undefined,
+    alwaysOnSensing:
+      alwaysOnVal === 'on' || alwaysOnVal === 'enabled' || alwaysOnVal === true
+        ? true
+        : alwaysOnVal === 'off' || alwaysOnVal === 'disabled' || alwaysOnVal === false
+          ? false
+          : undefined,
+    welcomeCooling:
+      welcomeCoolingVal === 'on' || welcomeCoolingVal === 'enabled' || welcomeCoolingVal === true
+        ? true
+        : welcomeCoolingVal === 'off' ||
+            welcomeCoolingVal === 'disabled' ||
+            welcomeCoolingVal === false
+          ? false
+          : undefined,
+    stepCooling:
+      typeof stepCoolingVal === 'number' || typeof stepCoolingVal === 'string'
+        ? stepCoolingVal
+        : undefined,
+    supportedStepCooling: Array.isArray(supportedStepCoolingRaw)
+      ? supportedStepCoolingRaw.filter(
+          (x): x is number | string => typeof x === 'number' || typeof x === 'string',
+        )
+      : undefined,
+    powerSavingWhileAway:
+      powerSavingAwayVal === 'on' || powerSavingAwayVal === 'enabled'
+        ? true
+        : powerSavingAwayVal === 'off' || powerSavingAwayVal === 'disabled'
+          ? false
+          : undefined,
+    selfCheck,
     spiMode: typeof spiVal === 'string' ? spiVal : undefined,
     doNotDisturb: dndVal === 'on' ? true : dndVal === 'off' ? false : undefined,
     displayMode: typeof displayModeVal === 'string' ? displayModeVal : undefined,
@@ -4617,9 +4750,8 @@ async function sendSmartThingsClimateCommands(
   if (typeof body.doNotDisturb === 'boolean') {
     commands.push({
       component: 'main',
-      capability: 'custom.doNotDisturb',
-      command: 'setDoNotDisturb',
-      arguments: [body.doNotDisturb ? 'on' : 'off'],
+      capability: 'custom.doNotDisturbMode',
+      command: body.doNotDisturb ? 'doNotDisturbOn' : 'doNotDisturbOff',
     });
   }
   if (body.resetDustFilter === true) {
@@ -4627,6 +4759,54 @@ async function sendSmartThingsClimateCommands(
       component: 'main',
       capability: 'custom.dustFilter',
       command: 'resetDustFilter',
+    });
+  }
+  if (typeof body.stepCooling === 'number' || typeof body.stepCooling === 'string') {
+    const rate = Number(body.stepCooling);
+    if (Number.isFinite(rate) && rate >= 0) {
+      commands.push({
+        component: 'main',
+        capability: 'samsungce.stepCooling',
+        command: 'setOperationRate',
+        arguments: [Math.round(rate)],
+      });
+    }
+  }
+  if (typeof body.alwaysOnSensing === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.alwaysOnSensing',
+      command: body.alwaysOnSensing ? 'on' : 'off',
+      arguments: ['devicePlugin'],
+    });
+  }
+  if (typeof body.welcomeCooling === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.welcomeCooling',
+      command: 'setWelcomeCoolingState',
+      arguments: [body.welcomeCooling ? 'on' : 'off'],
+    });
+  }
+  if (typeof body.powerSavingWhileAway === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.powerSavingWhileAway',
+      command: body.powerSavingWhileAway ? 'on' : 'off',
+    });
+  }
+  if (body.startSelfCheck === true) {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.selfCheck',
+      command: 'startSelfCheck',
+    });
+  }
+  if (body.cancelSelfCheck === true) {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.selfCheck',
+      command: 'cancelSelfCheck',
     });
   }
 
@@ -5030,6 +5210,22 @@ async function startServer(): Promise<void> {
         smartThingsFetch<unknown>(`/devices/${deviceId}/health`).catch(() => null),
       ]);
       const details = parseSmartThingsDetails(meta || {}, status, health);
+
+      const samples = recordSmartThingsHistorySample(deviceId, {
+        timestamp: nowIso(),
+        powerWatts: details.energy?.powerWatts,
+        energyKwh: details.energy?.energyKwh,
+        deltaEnergyKwh: details.energy?.deltaEnergyKwh,
+        savedEnergyKwh: details.energy?.savedEnergyKwh,
+        power: details.power,
+        targetTemp: details.targetTemp,
+        ambientTemp: details.ambientTemp,
+      });
+      if (details.energy) {
+        details.energy.samples = samples;
+      } else if (samples.length > 0) {
+        details.energy = {samples};
+      }
 
       // Keep local hubState card synchronized when this unit is already registered
       const existing = hubState.climate.find(

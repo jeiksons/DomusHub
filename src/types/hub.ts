@@ -76,6 +76,17 @@ export interface SmartThingsDevicesResponse {
   fetchedAt: string;
 }
 
+export interface SmartThingsEnergySample {
+  timestamp: string;
+  powerWatts?: number;
+  energyKwh?: number;
+  deltaEnergyKwh?: number;
+  savedEnergyKwh?: number;
+  power?: boolean;
+  targetTemp?: number;
+  ambientTemp?: number;
+}
+
 export interface SmartThingsEnergyReport {
   powerWatts?: number;
   energyKwh?: number;
@@ -83,14 +94,25 @@ export interface SmartThingsEnergyReport {
   savedEnergyKwh?: number;
   start?: string;
   end?: string;
+  aiEnergyMode?: boolean;
+  energyType?: string;
+  samples?: SmartThingsEnergySample[];
 }
 
 export interface SmartThingsFilterInfo {
   status?: string;
   usagePercent?: number;
+  remainingPercent?: number;
   usageHours?: number;
   capacityHours?: number;
   canReset?: boolean;
+}
+
+export interface SmartThingsSelfCheckInfo {
+  status?: string;
+  progress?: number;
+  errors?: string[];
+  supported?: boolean;
 }
 
 export interface SmartThingsDeviceDetails {
@@ -122,6 +144,12 @@ export interface SmartThingsDeviceDetails {
   autoClean?: boolean;
   childLock?: boolean;
   tropicalNightTemp?: number;
+  alwaysOnSensing?: boolean;
+  welcomeCooling?: boolean;
+  stepCooling?: number | string;
+  supportedStepCooling?: Array<number | string>;
+  powerSavingWhileAway?: boolean;
+  selfCheck?: SmartThingsSelfCheckInfo;
   spiMode?: string;
   doNotDisturb?: boolean;
   displayMode?: string;
