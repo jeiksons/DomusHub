@@ -10,6 +10,7 @@ import {
   Radar,
   Radio,
   RefreshCw,
+  SlidersHorizontal,
   Snowflake,
   Trash2,
   Wind,
@@ -23,10 +24,12 @@ import type {
   ClimateScanResponse,
   ClimateScanResult,
   FanSpeed,
+  SmartThingsDeviceDetails,
   SmartThingsDevicesResponse,
   SmartThingsDiscoveredDevice,
   SmartThingsStatusResponse,
 } from '../types/hub';
+import {SmartThingsControlModal} from './SmartThingsControlModal';
 
 interface ClimateModuleProps {
   devices: ClimateDevice[];
@@ -34,19 +37,28 @@ interface ClimateModuleProps {
   showAddModal: boolean;
   onOpenAddModal: () => void;
   onCloseAddModal: () => void;
-  onCommand: (id: string, payload: Record<string, unknown>) => void;
+  onCommand: (id: string, payload: Record<string, unknown>) => Promise<unknown>;
   onAddDevice: (payload: {
     name: string;
     room: string;
     protocol: ClimateProtocol;
     endpoint: string;
   }) => Promise<void>;
+  onUpdateDevice?: (id: string, payload: {name?: string; room?: string}) => Promise<unknown>;
   onDeleteDevice: (id: string) => void;
   onGetSuggestedSubnet?: () => Promise<string>;
   onScanNetwork?: (subnet?: string) => Promise<ClimateScanResponse>;
   onGetSmartThingsStatus?: () => Promise<SmartThingsStatusResponse>;
   onFetchSmartThingsDevices?: (showAll?: boolean) => Promise<SmartThingsDevicesResponse>;
+  onFetchSmartThingsDetails?: (deviceId: string) => Promise<SmartThingsDeviceDetails>;
   onSyncSmartThingsDevices?: () => Promise<{synced: number; total: number}>;
+}
+
+function extractSmartThingsUuid(endpoint: string): string | null {
+  const match = String(endpoint || '').match(
+    /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
+  );
+  return match ? match[1] : null;
 }
 
 const MODE_OPTIONS: Array<{value: ClimateMode; label: string; icon: typeof Snowflake}> = [
@@ -77,11 +89,13 @@ export function ClimateModule({
   onCloseAddModal,
   onCommand,
   onAddDevice,
+  onUpdateDevice,
   onDeleteDevice,
   onGetSuggestedSubnet,
   onScanNetwork,
   onGetSmartThingsStatus,
   onFetchSmartThingsDevices,
+  onFetchSmartThingsDetails,
   onSyncSmartThingsDevices,
 }: ClimateModuleProps) {
   const [name, setName] = useState('');
@@ -107,6 +121,7 @@ export function ClimateModule({
   const [stError, setStError] = useState<string | null>(null);
   const [stSyncMessage, setStSyncMessage] = useState<string | null>(null);
   const [stDevices, setStDevices] = useState<SmartThingsDiscoveredDevice[]>([]);
+  const [managedSt, setManagedSt] = useState<{deviceId: string; id: string} | null>(null);
 
   useEffect(() => {
     if (!showScanner || !onGetSuggestedSubnet) return;
@@ -886,7 +901,21 @@ export function ClimateModule({
                   </button>
 
                   <div className="flex items-center gap-1.5 min-w-0">
-                    {device.protocol === 'Broadlink IR' ? (
+                    {device.protocol === 'SmartThings API' &&
+                    onFetchSmartThingsDetails &&
+                    extractSmartThingsUuid(device.endpoint) ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const uuid = extractSmartThingsUuid(device.endpoint);
+                          if (uuid) setManagedSt({id: device.id, deviceId: uuid});
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 whitespace-nowrap dark:border-indigo-800/70 dark:bg-indigo-950/50 dark:text-indigo-200 dark:hover:bg-indigo-950/80"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5" />
+                        SmartThings
+                      </button>
+                    ) : device.protocol === 'Broadlink IR' ? (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -1046,6 +1075,23 @@ export function ClimateModule({
           </div>
         </div>
       )}
+
+      {managedSt && onFetchSmartThingsDetails && (() => {
+        const target = devices.find((d) => d.id === managedSt.id);
+        if (!target) return null;
+        return (
+          <SmartThingsControlModal
+            device={target}
+            deviceId={managedSt.deviceId}
+            onClose={() => setManagedSt(null)}
+            onFetchDetails={onFetchSmartThingsDetails}
+            onSendCommand={onCommand}
+            onUpdateDevice={async (id, payload) => {
+              if (onUpdateDevice) await onUpdateDevice(id, payload);
+            }}
+          />
+        );
+      })()}
     </div>
   );
 }

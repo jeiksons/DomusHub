@@ -54,11 +54,13 @@ export default function App() {
     refreshState,
     sendClimateCommand,
     addClimateDevice,
+    updateClimateDevice,
     deleteClimateDevice,
     getClimateSuggestedSubnet,
     scanClimateOnLan,
     getSmartThingsStatus,
     fetchSmartThingsDevices,
+    fetchSmartThingsDetails,
     syncSmartThingsDevices,
     sendLightingCommand,
     addLightingDevice,
@@ -270,11 +272,13 @@ export default function App() {
                   onCloseAddModal={() => setShowAddClimateModal(false)}
                   onCommand={sendClimateCommand}
                   onAddDevice={addClimateDevice}
+                  onUpdateDevice={updateClimateDevice}
                   onDeleteDevice={deleteClimateDevice}
                   onGetSuggestedSubnet={getClimateSuggestedSubnet}
                   onScanNetwork={scanClimateOnLan}
                   onGetSmartThingsStatus={getSmartThingsStatus}
                   onFetchSmartThingsDevices={fetchSmartThingsDevices}
+                  onFetchSmartThingsDetails={fetchSmartThingsDetails}
                   onSyncSmartThingsDevices={syncSmartThingsDevices}
                 />
               )}

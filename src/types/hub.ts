@@ -76,6 +76,60 @@ export interface SmartThingsDevicesResponse {
   fetchedAt: string;
 }
 
+export interface SmartThingsEnergyReport {
+  powerWatts?: number;
+  energyKwh?: number;
+  deltaEnergyKwh?: number;
+  savedEnergyKwh?: number;
+  start?: string;
+  end?: string;
+}
+
+export interface SmartThingsFilterInfo {
+  status?: string;
+  usagePercent?: number;
+  usageHours?: number;
+  capacityHours?: number;
+  canReset?: boolean;
+}
+
+export interface SmartThingsDeviceDetails {
+  deviceId: string;
+  name: string;
+  label: string;
+  manufacturerName?: string;
+  model?: string;
+  firmwareVersion?: string;
+  online?: boolean;
+  lastHealthUpdate?: string;
+  capabilities: string[];
+  power?: boolean;
+  targetTemp?: number;
+  minTemp?: number;
+  maxTemp?: number;
+  ambientTemp?: number;
+  humidity?: number;
+  mode?: string;
+  supportedModes?: string[];
+  optionalMode?: string;
+  supportedOptionalModes?: string[];
+  fanMode?: string;
+  supportedFanModes?: string[];
+  oscillationMode?: string;
+  supportedOscillationModes?: string[];
+  lighting?: 'on' | 'off';
+  beepEnabled?: boolean;
+  autoClean?: boolean;
+  childLock?: boolean;
+  tropicalNightTemp?: number;
+  spiMode?: string;
+  doNotDisturb?: boolean;
+  displayMode?: string;
+  energy?: SmartThingsEnergyReport;
+  filter?: SmartThingsFilterInfo;
+  rawStatusUpdatedAt: string;
+}
+
 export type LightingProtocol = 'Tuya LAN' | 'MQTT' | 'Tasmota' | 'ESP32';
 export type LightingKind = 'light' | 'outlet';
 

@@ -12,6 +12,7 @@ import type {
   RecordingProbeResponse,
   RecordingsListResponse,
   RoutineRule,
+  SmartThingsDeviceDetails,
   SmartThingsDevicesResponse,
   SmartThingsStatusResponse,
   StorageConfig,
@@ -184,6 +185,12 @@ export function useHubConnection(customBaseUrl: string) {
     [sendRest],
   );
 
+  const updateClimateDevice = useCallback(
+    (id: string, payload: {name?: string; room?: string}) =>
+      sendRest(id, `/api/climate/${id}`, 'PATCH', payload),
+    [sendRest],
+  );
+
   const getClimateSuggestedSubnet = useCallback(async (): Promise<string> => {
     try {
       const res = await fetch(buildHttpUrl('/api/climate/subnet'));
@@ -319,6 +326,33 @@ export function useHubConnection(customBaseUrl: string) {
     }
     return {synced: parsed?.synced ?? 0, total: parsed?.total ?? 0};
   }, [buildHttpUrl]);
+
+  const fetchSmartThingsDetails = useCallback(
+    async (deviceId: string): Promise<SmartThingsDeviceDetails> => {
+      const res = await fetch(
+        buildHttpUrl(`/api/climate/smartthings/devices/${encodeURIComponent(deviceId)}/details`),
+      );
+      const text = await res.text().catch(() => '');
+      let parsed: (SmartThingsDeviceDetails & {error?: string}) | null = null;
+      if (text) {
+        try {
+          parsed = JSON.parse(text) as SmartThingsDeviceDetails & {error?: string};
+        } catch {
+          parsed = null;
+        }
+      }
+      if (!res.ok) {
+        throw new Error(
+          parsed?.error || `Erro HTTP ${res.status} ao carregar detalhes do SmartThings.`,
+        );
+      }
+      if (!parsed || !parsed.deviceId) {
+        throw new Error('Resposta inválida ao carregar detalhes do SmartThings.');
+      }
+      return parsed;
+    },
+    [buildHttpUrl],
+  );
 
   const sendLightingCommand = useCallback(
     (id: string, payload: Record<string, unknown>) =>
@@ -911,11 +945,13 @@ export function useHubConnection(customBaseUrl: string) {
     refreshState: fetchState,
     sendClimateCommand,
     addClimateDevice,
+    updateClimateDevice,
     deleteClimateDevice,
     getClimateSuggestedSubnet,
     scanClimateOnLan,
     getSmartThingsStatus,
     fetchSmartThingsDevices,
+    fetchSmartThingsDetails,
     syncSmartThingsDevices,
     sendLightingCommand,
     addLightingDevice,

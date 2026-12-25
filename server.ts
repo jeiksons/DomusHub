@@ -34,6 +34,7 @@ import type {
   RecordingItem,
   RecordingProbeResponse,
   RoutineRule,
+  SmartThingsDeviceDetails,
   StorageConfig,
   StorageDiskStatus,
 } from './src/types/hub.ts';
@@ -4304,6 +4305,186 @@ async function fetchSmartThingsDeviceStatus(deviceId: string): Promise<SmartThin
   }
 }
 
+function parseSmartThingsDetails(
+  deviceMeta: Record<string, unknown>,
+  statusRaw: unknown,
+  healthRaw: unknown,
+): SmartThingsDeviceDetails {
+  const components = Array.isArray(deviceMeta.components)
+    ? (deviceMeta.components as Array<{id?: string; capabilities?: Array<{id?: string}>}>)
+    : [];
+  const mainComp = components.find((c) => c.id === 'main') ?? components[0];
+  const capabilities = Array.from(
+    new Set(
+      (components.length ? components : [mainComp])
+        .flatMap((c) => (c?.capabilities || []).map((cap) => cap.id || ''))
+        .filter(Boolean),
+    ),
+  );
+  const capSet = new Set(capabilities);
+
+  const mainStatus =
+    (statusRaw as {components?: {main?: Record<string, Record<string, {value?: unknown; unit?: string}>>}})
+      ?.components?.main ?? {};
+
+  const getAttr = (cap: string, attr: string): unknown => mainStatus[cap]?.[attr]?.value;
+
+  const sw = getAttr('switch', 'switch');
+  const setpoint = getAttr('thermostatCoolingSetpoint', 'coolingSetpoint');
+  const setpointRange = getAttr('thermostatCoolingSetpoint', 'coolingSetpointRange') as
+    | {minimum?: number; maximum?: number}
+    | undefined;
+  const temp = getAttr('temperatureMeasurement', 'temperature');
+  const hum = getAttr('relativeHumidityMeasurement', 'humidity');
+  const mode = getAttr('airConditionerMode', 'airConditionerMode');
+  const supportedModes = getAttr('airConditionerMode', 'supportedAcModes');
+  const optMode = getAttr('custom.airConditionerOptionalMode', 'acOptionalMode');
+  const supportedOptModes = getAttr(
+    'custom.airConditionerOptionalMode',
+    'supportedAcOptionalMode',
+  );
+  const fanMode = getAttr('airConditionerFanMode', 'fanMode');
+  const supportedFanModes = getAttr('airConditionerFanMode', 'supportedAcFanModes');
+  const oscMode = getAttr('fanOscillationMode', 'fanOscillationMode');
+  const supportedOscModes = getAttr('fanOscillationMode', 'supportedFanOscillationModes');
+
+  const lightingVal =
+    getAttr('samsungce.airConditionerLighting', 'lighting') ??
+    getAttr('samsungce.airConditionerDisplay', 'display');
+  const beepVal =
+    getAttr('samsungce.airConditionerBeep', 'beep') ??
+    getAttr('samsungce.airConditionerBeep', 'state');
+  const audioVol = getAttr('audioVolume', 'volume');
+  const autoCleanVal =
+    getAttr('custom.autoCleaningMode', 'autoCleaningMode') ??
+    getAttr('samsungce.autoCleaningMode', 'autoCleaningMode');
+  const lockVal = getAttr('samsungce.individualControlLock', 'lockState');
+  const tropicalVal = getAttr(
+    'custom.airConditionerTropicalNightMode',
+    'acTropicalNightModeLevel',
+  );
+  const spiVal = getAttr('custom.spiMode', 'spiMode');
+  const dndVal =
+    getAttr('custom.doNotDisturbMode', 'doNotDisturb') ??
+    getAttr('custom.doNotDisturb', 'doNotDisturb');
+  const displayModeVal = getAttr('custom.airConditionerDisplay', 'displayMode');
+
+  // Energy / Power consumption
+  const pcr = getAttr('powerConsumptionReport', 'powerConsumption') as
+    | {
+        power?: number;
+        energy?: number;
+        deltaEnergy?: number;
+        energySaved?: number;
+        start?: string;
+        end?: string;
+      }
+    | undefined;
+  const meterPower = getAttr('powerMeter', 'power');
+  const meterEnergy = getAttr('energyMeter', 'energy');
+  const energy: SmartThingsDeviceDetails['energy'] =
+    pcr || typeof meterPower === 'number' || typeof meterEnergy === 'number'
+      ? {
+          powerWatts:
+            typeof pcr?.power === 'number'
+              ? Math.round(pcr.power)
+              : typeof meterPower === 'number'
+                ? Math.round(meterPower)
+                : undefined,
+          energyKwh:
+            typeof pcr?.energy === 'number'
+              ? Number((pcr.energy / 1000).toFixed(2))
+              : typeof meterEnergy === 'number'
+                ? Number(meterEnergy.toFixed(2))
+                : undefined,
+          deltaEnergyKwh:
+            typeof pcr?.deltaEnergy === 'number'
+              ? Number((pcr.deltaEnergy / 1000).toFixed(3))
+              : undefined,
+          savedEnergyKwh:
+            typeof pcr?.energySaved === 'number'
+              ? Number((pcr.energySaved / 1000).toFixed(2))
+              : undefined,
+          start: typeof pcr?.start === 'string' ? pcr.start : undefined,
+          end: typeof pcr?.end === 'string' ? pcr.end : undefined,
+        }
+      : undefined;
+
+  // Dust filter maintenance
+  const dfStatus = getAttr('custom.dustFilter', 'dustFilterStatus');
+  const dfUsage = getAttr('custom.dustFilter', 'dustFilterUsage');
+  const dfCapacity = getAttr('custom.dustFilter', 'dustFilterCapacity');
+  const filter: SmartThingsDeviceDetails['filter'] =
+    typeof dfStatus === 'string' || typeof dfUsage === 'number' || capSet.has('custom.dustFilter')
+      ? {
+          status: typeof dfStatus === 'string' ? dfStatus : undefined,
+          usageHours: typeof dfUsage === 'number' ? dfUsage : undefined,
+          capacityHours: typeof dfCapacity === 'number' ? dfCapacity : undefined,
+          usagePercent:
+            typeof dfUsage === 'number' && typeof dfCapacity === 'number' && dfCapacity > 0
+              ? Math.min(100, Math.round((dfUsage / dfCapacity) * 100))
+              : undefined,
+          canReset: capSet.has('custom.dustFilter'),
+        }
+      : undefined;
+
+  const ocf = deviceMeta.ocf as {modelNumber?: string; firmwareVersion?: string} | undefined;
+  const health = healthRaw as {state?: string; lastUpdatedDate?: string} | undefined;
+
+  return {
+    deviceId: String(deviceMeta.deviceId || ''),
+    name: String(deviceMeta.name || deviceMeta.label || 'Samsung AC'),
+    label: String(deviceMeta.label || deviceMeta.name || 'Samsung AC'),
+    manufacturerName:
+      typeof deviceMeta.manufacturerName === 'string' ? deviceMeta.manufacturerName : undefined,
+    model: ocf?.modelNumber || (typeof deviceMeta.deviceTypeName === 'string' ? deviceMeta.deviceTypeName : undefined),
+    firmwareVersion: ocf?.firmwareVersion,
+    online: health?.state ? health.state.toUpperCase() === 'ONLINE' : undefined,
+    lastHealthUpdate: health?.lastUpdatedDate,
+    capabilities,
+    power: sw === 'on' ? true : sw === 'off' ? false : undefined,
+    targetTemp: typeof setpoint === 'number' ? Math.round(setpoint) : undefined,
+    minTemp: typeof setpointRange?.minimum === 'number' ? Math.round(setpointRange.minimum) : 16,
+    maxTemp: typeof setpointRange?.maximum === 'number' ? Math.round(setpointRange.maximum) : 30,
+    ambientTemp: typeof temp === 'number' ? Number(temp.toFixed(1)) : undefined,
+    humidity: typeof hum === 'number' ? Math.round(hum) : undefined,
+    mode: typeof mode === 'string' ? mode : undefined,
+    supportedModes: Array.isArray(supportedModes)
+      ? supportedModes.filter((x): x is string => typeof x === 'string')
+      : undefined,
+    optionalMode: typeof optMode === 'string' ? optMode : undefined,
+    supportedOptionalModes: Array.isArray(supportedOptModes)
+      ? supportedOptModes.filter((x): x is string => typeof x === 'string')
+      : undefined,
+    fanMode: typeof fanMode === 'string' ? fanMode : undefined,
+    supportedFanModes: Array.isArray(supportedFanModes)
+      ? supportedFanModes.filter((x): x is string => typeof x === 'string')
+      : undefined,
+    oscillationMode: typeof oscMode === 'string' ? oscMode : undefined,
+    supportedOscillationModes: Array.isArray(supportedOscModes)
+      ? supportedOscModes.filter((x): x is string => typeof x === 'string')
+      : undefined,
+    lighting: lightingVal === 'on' ? 'on' : lightingVal === 'off' ? 'off' : undefined,
+    beepEnabled:
+      beepVal === 'on' || beepVal === 'enabled'
+        ? true
+        : beepVal === 'off' || beepVal === 'disabled'
+          ? false
+          : typeof audioVol === 'number'
+            ? audioVol > 0
+            : undefined,
+    autoClean: autoCleanVal === 'on' ? true : autoCleanVal === 'off' ? false : undefined,
+    childLock: lockVal === 'locked' ? true : lockVal === 'unlocked' ? false : undefined,
+    tropicalNightTemp: typeof tropicalVal === 'number' ? tropicalVal : undefined,
+    spiMode: typeof spiVal === 'string' ? spiVal : undefined,
+    doNotDisturb: dndVal === 'on' ? true : dndVal === 'off' ? false : undefined,
+    displayMode: typeof displayModeVal === 'string' ? displayModeVal : undefined,
+    energy,
+    filter,
+    rawStatusUpdatedAt: nowIso(),
+  };
+}
+
 async function sendSmartThingsClimateCommands(
   deviceId: string,
   body: Record<string, unknown>,
@@ -4331,8 +4512,15 @@ async function sendSmartThingsClimateCommands(
       arguments: [temp],
     });
   }
-  if (typeof body.mode === 'string' && ['cool', 'fan', 'dry', 'auto'].includes(body.mode)) {
-    const stMode = body.mode === 'fan' ? 'fanOnly' : body.mode;
+  if (typeof body.stMode === 'string' && body.stMode.trim()) {
+    commands.push({
+      component: 'main',
+      capability: 'airConditionerMode',
+      command: 'setAirConditionerMode',
+      arguments: [body.stMode.trim()],
+    });
+  } else if (typeof body.mode === 'string' && ['cool', 'fan', 'dry', 'auto', 'heat'].includes(body.mode)) {
+    const stMode = body.mode === 'fan' ? 'wind' : body.mode;
     commands.push({
       component: 'main',
       capability: 'airConditionerMode',
@@ -4340,9 +4528,24 @@ async function sendSmartThingsClimateCommands(
       arguments: [stMode],
     });
   }
-  if (
+  if (typeof body.optionalMode === 'string' && body.optionalMode.trim()) {
+    commands.push({
+      component: 'main',
+      capability: 'custom.airConditionerOptionalMode',
+      command: 'setAcOptionalMode',
+      arguments: [body.optionalMode.trim()],
+    });
+  }
+  if (typeof body.fanMode === 'string' && body.fanMode.trim()) {
+    commands.push({
+      component: 'main',
+      capability: 'airConditionerFanMode',
+      command: 'setFanMode',
+      arguments: [body.fanMode.trim()],
+    });
+  } else if (
     typeof body.fanSpeed === 'string' &&
-    ['low', 'medium', 'high', 'turbo'].includes(body.fanSpeed)
+    ['low', 'medium', 'high', 'turbo', 'auto'].includes(body.fanSpeed)
   ) {
     commands.push({
       component: 'main',
@@ -4351,12 +4554,79 @@ async function sendSmartThingsClimateCommands(
       arguments: [body.fanSpeed],
     });
   }
-  if (typeof body.swing === 'boolean') {
+  if (typeof body.oscillationMode === 'string' && body.oscillationMode.trim()) {
+    commands.push({
+      component: 'main',
+      capability: 'fanOscillationMode',
+      command: 'setFanOscillationMode',
+      arguments: [body.oscillationMode.trim()],
+    });
+  } else if (typeof body.swing === 'boolean') {
     commands.push({
       component: 'main',
       capability: 'fanOscillationMode',
       command: 'setFanOscillationMode',
       arguments: [body.swing ? 'vertical' : 'fixed'],
+    });
+  }
+  if (body.lighting === 'on' || body.lighting === 'off') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.airConditionerLighting',
+      command: body.lighting,
+    });
+  }
+  if (typeof body.beepEnabled === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.airConditionerBeep',
+      command: body.beepEnabled ? 'on' : 'off',
+    });
+  }
+  if (typeof body.autoClean === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'custom.autoCleaningMode',
+      command: 'setAutoCleaningMode',
+      arguments: [body.autoClean ? 'on' : 'off'],
+    });
+  }
+  if (typeof body.childLock === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'samsungce.individualControlLock',
+      command: body.childLock ? 'lock' : 'unlock',
+    });
+  }
+  if (typeof body.tropicalNightTemp === 'number') {
+    commands.push({
+      component: 'main',
+      capability: 'custom.airConditionerTropicalNightMode',
+      command: 'setAcTropicalNightModeLevel',
+      arguments: [Math.round(body.tropicalNightTemp)],
+    });
+  }
+  if (typeof body.spiMode === 'string' && body.spiMode.trim()) {
+    commands.push({
+      component: 'main',
+      capability: 'custom.spiMode',
+      command: 'setSpiMode',
+      arguments: [body.spiMode.trim()],
+    });
+  }
+  if (typeof body.doNotDisturb === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'custom.doNotDisturb',
+      command: 'setDoNotDisturb',
+      arguments: [body.doNotDisturb ? 'on' : 'off'],
+    });
+  }
+  if (body.resetDustFilter === true) {
+    commands.push({
+      component: 'main',
+      capability: 'custom.dustFilter',
+      command: 'resetDustFilter',
     });
   }
 
@@ -4741,6 +5011,80 @@ async function startServer(): Promise<void> {
     }
 
     res.json({synced: updatedCount, total: targets.length, syncedAt: nowIso()});
+  });
+
+  app.get('/api/climate/smartthings/devices/:deviceId/details', async (req, res) => {
+    if (!getSmartThingsToken()) {
+      res.status(412).json({error: 'SMARTTHINGS_TOKEN não configurado no servidor (.env).'});
+      return;
+    }
+    const deviceId = String(req.params.deviceId || '').trim();
+    if (!/^[0-9a-f-]{36}$/i.test(deviceId)) {
+      res.status(400).json({error: 'ID de dispositivo SmartThings inválido.'});
+      return;
+    }
+    try {
+      const [meta, status, health] = await Promise.all([
+        smartThingsFetch<Record<string, unknown>>(`/devices/${deviceId}`),
+        smartThingsFetch<unknown>(`/devices/${deviceId}/status`),
+        smartThingsFetch<unknown>(`/devices/${deviceId}/health`).catch(() => null),
+      ]);
+      const details = parseSmartThingsDetails(meta || {}, status, health);
+
+      // Keep local hubState card synchronized when this unit is already registered
+      const existing = hubState.climate.find(
+        (d) => d.protocol === 'SmartThings API' && (d.endpoint || '').includes(deviceId),
+      );
+      if (existing) {
+        if (typeof details.power === 'boolean') existing.power = details.power;
+        if (typeof details.targetTemp === 'number') existing.targetTemp = details.targetTemp;
+        if (typeof details.ambientTemp === 'number') existing.ambientTemp = details.ambientTemp;
+        if (typeof details.humidity === 'number') existing.humidity = details.humidity;
+        if (details.mode === 'cool' || details.mode === 'dry' || details.mode === 'auto') {
+          existing.mode = details.mode;
+        } else if (details.mode === 'fanOnly' || details.mode === 'wind' || details.mode === 'fan') {
+          existing.mode = 'fan';
+        }
+        if (
+          details.fanMode === 'low' ||
+          details.fanMode === 'medium' ||
+          details.fanMode === 'high' ||
+          details.fanMode === 'turbo'
+        ) {
+          existing.fanSpeed = details.fanMode;
+        }
+        if (typeof details.oscillationMode === 'string') {
+          existing.swing = details.oscillationMode !== 'fixed' && details.oscillationMode !== 'off';
+        }
+        if (typeof details.online === 'boolean') existing.online = details.online;
+        existing.updatedAt = nowIso();
+        broadcastStateUpdate();
+      }
+
+      res.json(details);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao consultar detalhes no SmartThings.';
+      res.status(502).json({error: msg});
+    }
+  });
+
+  app.patch('/api/climate/:id', (req, res) => {
+    const device = hubState.climate.find((d) => d.id === req.params.id);
+    if (!device) {
+      res.status(404).json({error: 'Dispositivo de clima não encontrado'});
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    if (typeof body.name === 'string' && body.name.trim()) {
+      device.name = body.name.trim();
+    }
+    if (typeof body.room === 'string' && body.room.trim()) {
+      device.room = body.room.trim();
+    }
+    device.updatedAt = nowIso();
+    const log = appendLog('Clima', device.protocol, `Unidade atualizada: ${device.name}`, device.room);
+    broadcastStateUpdate(log);
+    res.json(device);
   });
 
   app.post('/api/climate/:id/command', async (req, res) => {
