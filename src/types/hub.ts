@@ -113,6 +113,13 @@ export interface EmapFloor {
 
 export type CameraRecordingHealth = 'recording' | 'starting' | 'stalled' | 'paused' | 'error';
 export type MotionSensitivity = 'low' | 'medium' | 'high';
+export type MotionCategory = 'person' | 'car' | 'bicycle' | 'motorcycle' | 'animal' | 'other';
+
+export interface MotionDetectionObject {
+  category: MotionCategory;
+  label: string;
+  score: number;
+}
 
 export interface MotionEvent {
   id: string;
@@ -123,6 +130,10 @@ export interface MotionEvent {
   intensity: number;
   sensitivity: MotionSensitivity;
   snapshotUrl: string | null;
+  category?: MotionCategory;
+  categories?: MotionCategory[];
+  detections?: MotionDetectionObject[];
+  classificationStatus?: 'pending' | 'classified' | 'unavailable';
 }
 
 export interface CameraDevice {

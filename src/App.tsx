@@ -68,6 +68,9 @@ export default function App() {
     deleteMotionEvent,
     clearMotionEvents,
     getMotionSnapshotUrl,
+    classifyPendingMotionEvents,
+    updateMotionEventCategory,
+    fetchMotionClassifyStatus,
     batchRecordCameras,
     switchCameraQuality,
     sendCameraPtz,
@@ -309,6 +312,9 @@ export default function App() {
                   onDeleteMotionEvent={deleteMotionEvent}
                   onClearMotionEvents={clearMotionEvents}
                   onGetMotionSnapshotUrl={getMotionSnapshotUrl}
+                  onClassifyPendingMotion={classifyPendingMotionEvents}
+                  onUpdateMotionCategory={updateMotionEventCategory}
+                  onFetchMotionClassifyStatus={fetchMotionClassifyStatus}
                   onBatchRecord={batchRecordCameras}
                   onSwitchQuality={switchCameraQuality}
                   onSendPtz={sendCameraPtz}

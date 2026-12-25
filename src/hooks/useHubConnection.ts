@@ -5,6 +5,7 @@ import type {
   EmapCameraPin,
   HubState,
   MosaicLayout,
+  MotionCategory,
   PtzAction,
   PtzPreset,
   RecordingProbeResponse,
@@ -288,6 +289,37 @@ export function useHubConnection(customBaseUrl: string) {
     (path: string) => buildHttpUrl(path),
     [buildHttpUrl],
   );
+
+  const classifyPendingMotionEvents = useCallback(
+    (force = false) =>
+      sendRest('motion-classify', '/api/motion/classify-pending', 'POST', {force}),
+    [sendRest],
+  );
+
+  const updateMotionEventCategory = useCallback(
+    (eventId: string, category: MotionCategory) =>
+      sendRest(
+        `motion-cat-${eventId}`,
+        `/api/motion/events/${encodeURIComponent(eventId)}/category`,
+        'PATCH',
+        {category},
+      ),
+    [sendRest],
+  );
+
+  const fetchMotionClassifyStatus = useCallback(async () => {
+    const res = await fetch(buildHttpUrl('/api/motion/classify/status'));
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()) as {
+      running: boolean;
+      queued: number;
+      processed: number;
+      total: number;
+      pendingCount: number;
+      modelReady: boolean;
+      modelError: string | null;
+    };
+  }, [buildHttpUrl]);
 
   const batchRecordCameras = useCallback(
     (recording: boolean) =>
@@ -748,6 +780,9 @@ export function useHubConnection(customBaseUrl: string) {
     deleteMotionEvent,
     clearMotionEvents,
     getMotionSnapshotUrl,
+    classifyPendingMotionEvents,
+    updateMotionEventCategory,
+    fetchMotionClassifyStatus,
     batchRecordCameras,
     switchCameraQuality,
     sendCameraPtz,

@@ -9,6 +9,7 @@ import {
   Tv,
   Workflow,
 } from 'lucide-react';
+import {MOTION_CATEGORY_META, isMotionCategory} from '../lib/motionCategories';
 import type {HubState, MotionEvent, NavSection} from '../types/hub';
 
 interface OverviewModuleProps {
@@ -385,9 +386,18 @@ export function OverviewModule({
                     )}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                      {ev.cameraName}
-                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                        {ev.cameraName}
+                      </p>
+                      {isMotionCategory(ev.category) && (
+                        <span
+                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[9px] font-semibold leading-none ${MOTION_CATEGORY_META[ev.category].badgeCls}`}
+                        >
+                          {MOTION_CATEGORY_META[ev.category].label}
+                        </span>
+                      )}
+                    </div>
                     <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
                       {ev.room} · {ev.intensity.toFixed(1)}%
                     </p>

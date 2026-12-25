@@ -23,6 +23,8 @@ import type {
   MediaDevice,
   MosaicLayout,
   MosaicPlan,
+  MotionCategory,
+  MotionDetectionObject,
   MotionEvent,
   MotionSensitivity,
   PtzAction,
@@ -1853,6 +1855,211 @@ function captureMotionSnapshotFile(cam: CameraDevice, eventId: string): Promise<
   });
 }
 
+const VALID_MOTION_CATEGORIES = new Set<MotionCategory>([
+  'person',
+  'car',
+  'bicycle',
+  'motorcycle',
+  'animal',
+  'other',
+]);
+
+function mapCocoClassToCategory(rawClass: string): MotionCategory | null {
+  const c = rawClass.toLowerCase().trim();
+  if (c === 'person') return 'person';
+  if (c === 'car' || c === 'truck' || c === 'bus' || c === 'train') return 'car';
+  if (c === 'bicycle') return 'bicycle';
+  if (c === 'motorcycle') return 'motorcycle';
+  if (
+    c === 'dog' ||
+    c === 'cat' ||
+    c === 'bird' ||
+    c === 'horse' ||
+    c === 'sheep' ||
+    c === 'cow' ||
+    c === 'elephant' ||
+    c === 'bear' ||
+    c === 'zebra' ||
+    c === 'giraffe'
+  ) {
+    return 'animal';
+  }
+  return null;
+}
+
+type TfModule = typeof import('@tensorflow/tfjs');
+type CocoModel = import('@tensorflow-models/coco-ssd').ObjectDetection;
+type JpegModule = typeof import('jpeg-js');
+
+let detectorPromise: Promise<{tf: TfModule; model: CocoModel; jpeg: JpegModule}> | null = null;
+let detectorReady = false;
+let detectorError: string | null = null;
+const motionClassifyQueue: string[] = [];
+const motionClassifyQueuedSet = new Set<string>();
+let motionClassifyRunning = false;
+let motionClassifyProcessed = 0;
+let motionClassifyTotal = 0;
+
+async function ensureObjectDetector(): Promise<{tf: TfModule; model: CocoModel; jpeg: JpegModule}> {
+  if (detectorPromise) return detectorPromise;
+  detectorError = null;
+  detectorPromise = (async () => {
+    const [tf, cocoSsd, jpegMod] = await Promise.all([
+      import('@tensorflow/tfjs'),
+      import('@tensorflow-models/coco-ssd'),
+      import('jpeg-js'),
+    ]);
+    const jpeg = ('default' in jpegMod && jpegMod.default ? jpegMod.default : jpegMod) as JpegModule;
+    const model = await cocoSsd.load({base: 'lite_mobilenet_v2'});
+    detectorReady = true;
+    return {tf, model, jpeg};
+  })().catch((err) => {
+    detectorPromise = null;
+    detectorReady = false;
+    detectorError =
+      err instanceof Error ? err.message : 'Falha ao carregar o modelo local de detecção.';
+    throw err;
+  });
+  return detectorPromise;
+}
+
+async function classifyMotionSnapshotFile(eventId: string): Promise<{
+  category: MotionCategory;
+  categories: MotionCategory[];
+  detections: MotionDetectionObject[];
+} | null> {
+  const filePath = resolveMotionSnapshotPath(eventId);
+  if (!filePath || !fs.existsSync(filePath)) return null;
+
+  const {tf, model, jpeg} = await ensureObjectDetector();
+  const rawBuf = fs.readFileSync(filePath);
+  const decoded = jpeg.decode(rawBuf, {useTArray: true});
+  if (!decoded || !decoded.width || !decoded.height || !decoded.data) return null;
+
+  const numPixels = decoded.width * decoded.height;
+  const rgb = new Int32Array(numPixels * 3);
+  for (let i = 0; i < numPixels; i++) {
+    const off4 = i * 4;
+    const off3 = i * 3;
+    rgb[off3] = decoded.data[off4];
+    rgb[off3 + 1] = decoded.data[off4 + 1];
+    rgb[off3 + 2] = decoded.data[off4 + 2];
+  }
+
+  const tensor = tf.tensor3d(rgb, [decoded.height, decoded.width, 3], 'int32');
+  let preds: Array<{class: string; score: number}> = [];
+  try {
+    preds = await model.detect(tensor, 12, 0.35);
+  } finally {
+    tensor.dispose();
+  }
+
+  const mapped: MotionDetectionObject[] = [];
+  const categoryBestScore = new Map<MotionCategory, number>();
+  for (const pred of preds) {
+    const cat = mapCocoClassToCategory(pred.class);
+    if (!cat) continue;
+    const score = Math.round(pred.score * 1000) / 1000;
+    mapped.push({category: cat, label: pred.class, score});
+    const prev = categoryBestScore.get(cat) ?? 0;
+    if (score > prev) categoryBestScore.set(cat, score);
+  }
+
+  mapped.sort((a, b) => b.score - a.score);
+  const categories = Array.from(categoryBestScore.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([cat]) => cat);
+
+  if (categories.length === 0) {
+    return {category: 'other', categories: ['other'], detections: []};
+  }
+  return {
+    category: categories[0],
+    categories,
+    detections: mapped.slice(0, 6),
+  };
+}
+
+function enqueueMotionClassification(eventIds: string[]): number {
+  let added = 0;
+  for (const id of eventIds) {
+    if (motionClassifyQueuedSet.has(id)) continue;
+    motionClassifyQueuedSet.add(id);
+    motionClassifyQueue.push(id);
+    added += 1;
+  }
+  if (added > 0) {
+    if (!motionClassifyRunning) {
+      motionClassifyProcessed = 0;
+      motionClassifyTotal = motionClassifyQueue.length;
+    } else {
+      motionClassifyTotal += added;
+    }
+    void runMotionClassificationQueue();
+  }
+  return added;
+}
+
+async function runMotionClassificationQueue(): Promise<void> {
+  if (motionClassifyRunning) return;
+  motionClassifyRunning = true;
+  let dirtyCount = 0;
+
+  try {
+    while (motionClassifyQueue.length > 0 && !isShuttingDown) {
+      const eventId = motionClassifyQueue.shift()!;
+      motionClassifyQueuedSet.delete(eventId);
+      const ev = motionEvents.find((e) => e.id === eventId);
+      if (!ev || !ev.snapshotUrl) {
+        motionClassifyProcessed += 1;
+        continue;
+      }
+
+      try {
+        const result = await classifyMotionSnapshotFile(eventId);
+        if (result) {
+          ev.category = result.category;
+          ev.categories = result.categories;
+          ev.detections = result.detections;
+          ev.classificationStatus = 'classified';
+          dirtyCount += 1;
+        } else {
+          ev.classificationStatus = 'unavailable';
+        }
+      } catch (err) {
+        console.warn(`[motion-classify:${eventId}]`, err instanceof Error ? err.message : String(err));
+        ev.classificationStatus = 'unavailable';
+        // Se falhou ao baixar/carregar o modelo, interrompe a fila para não ficar travando em loop
+        if (!detectorReady && detectorError) {
+          while (motionClassifyQueue.length > 0) {
+            const remId = motionClassifyQueue.shift()!;
+            motionClassifyQueuedSet.delete(remId);
+          }
+          break;
+        }
+      } finally {
+        motionClassifyProcessed += 1;
+      }
+
+      if (dirtyCount >= 1 && (motionClassifyQueue.length === 0 || dirtyCount >= 3)) {
+        saveMotionEvents();
+        broadcastStateUpdate();
+        dirtyCount = 0;
+      }
+      // Breve pausa para manter CPU baixa em servidores domésticos
+      if (motionClassifyQueue.length > 0) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+    }
+  } finally {
+    if (dirtyCount > 0) {
+      saveMotionEvents();
+      broadcastStateUpdate();
+    }
+    motionClassifyRunning = false;
+  }
+}
+
 async function recordMotionEvent(cam: CameraDevice, intensity: number): Promise<void> {
   const eventId = `mov_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
   const sensitivity = normalizeMotionSensitivity(cam.motionSensitivity);
@@ -1868,6 +2075,7 @@ async function recordMotionEvent(cam: CameraDevice, intensity: number): Promise<
     intensity: roundedIntensity,
     sensitivity,
     snapshotUrl,
+    classificationStatus: snapshotUrl ? 'pending' : 'unavailable',
   };
 
   motionEvents.unshift(event);
@@ -1893,6 +2101,10 @@ async function recordMotionEvent(cam: CameraDevice, intensity: number): Promise<
     `${cam.room} · intensidade ${roundedIntensity.toFixed(1)}% · sensibilidade ${sensLabel}`,
   );
   broadcastStateUpdate(log);
+
+  if (snapshotUrl) {
+    enqueueMotionClassification([eventId]);
+  }
 }
 
 function syncCameraMotionDetector(cam: CameraDevice): void {
@@ -5205,13 +5417,73 @@ async function startServer(): Promise<void> {
   // Motion detection events API
   app.get('/api/motion/events', (req, res) => {
     const camId = typeof req.query.cameraId === 'string' ? req.query.cameraId.trim() : '';
+    const categoryRaw = typeof req.query.category === 'string' ? req.query.category.trim() : '';
     const limitRaw = typeof req.query.limit === 'string' ? Number(req.query.limit) : 120;
     const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(300, Math.round(limitRaw))) : 120;
-    const list = camId ? motionEvents.filter((e) => e.cameraId === camId) : motionEvents;
+    let list = camId ? motionEvents.filter((e) => e.cameraId === camId) : motionEvents;
+    if (categoryRaw && VALID_MOTION_CATEGORIES.has(categoryRaw as MotionCategory)) {
+      const cat = categoryRaw as MotionCategory;
+      list = list.filter((e) => e.category === cat || e.categories?.includes(cat));
+    }
     res.json({
       total: list.length,
       events: list.slice(0, limit),
     });
+  });
+
+  app.get('/api/motion/classify/status', (_req, res) => {
+    const pendingCount = motionEvents.filter(
+      (e) => Boolean(e.snapshotUrl) && e.classificationStatus !== 'classified',
+    ).length;
+    res.json({
+      running: motionClassifyRunning,
+      queued: motionClassifyQueue.length,
+      processed: motionClassifyProcessed,
+      total: motionClassifyTotal,
+      pendingCount,
+      modelReady: detectorReady,
+      modelError: detectorError,
+    });
+  });
+
+  app.post('/api/motion/classify-pending', (req, res) => {
+    const force = Boolean(req.body?.force);
+    const targets = motionEvents
+      .filter((e) => Boolean(e.snapshotUrl) && (force || e.classificationStatus !== 'classified'))
+      .map((e) => e.id);
+    if (force) {
+      for (const e of motionEvents) {
+        if (e.snapshotUrl) e.classificationStatus = 'pending';
+      }
+      saveMotionEvents();
+    }
+    const enqueued = enqueueMotionClassification(targets);
+    res.json({
+      enqueued,
+      queued: motionClassifyQueue.length,
+      total: targets.length,
+      running: motionClassifyRunning,
+      modelError: detectorError,
+    });
+  });
+
+  app.patch('/api/motion/events/:id/category', (req, res) => {
+    const ev = motionEvents.find((e) => e.id === req.params.id);
+    if (!ev) {
+      res.status(404).json({error: 'Evento não encontrado'});
+      return;
+    }
+    const cat = String(req.body?.category || '').trim() as MotionCategory;
+    if (!VALID_MOTION_CATEGORIES.has(cat)) {
+      res.status(400).json({error: 'Categoria inválida'});
+      return;
+    }
+    ev.category = cat;
+    ev.categories = [cat];
+    ev.classificationStatus = 'classified';
+    saveMotionEvents();
+    broadcastStateUpdate();
+    res.json({event: ev});
   });
 
   app.get('/api/motion/events/:id/snapshot', (req, res) => {

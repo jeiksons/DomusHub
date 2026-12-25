@@ -1,31 +1,43 @@
 import {
   Bell,
+  Bike,
   Camera,
+  Car,
   ChevronLeft,
   ChevronRight,
   Download,
   Eye,
   Film,
   Grid2x2,
+  HelpCircle,
   LayoutGrid,
   Loader2,
   Map as MapIcon,
   Maximize2,
   Minimize2,
+  Motorbike,
   Pause,
+  PawPrint,
   Pencil,
   Play,
   Plus,
   RefreshCw,
   Save,
+  ScanSearch,
   Search,
   ShieldAlert,
   Square,
   Trash2,
+  User,
   Video,
   X,
 } from 'lucide-react';
 import {type ReactNode, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  MOTION_CATEGORY_META,
+  MOTION_CATEGORY_ORDER,
+  isMotionCategory,
+} from '../lib/motionCategories';
 import type {
   CameraDevice,
   CameraScanResult,
@@ -34,6 +46,7 @@ import type {
   HubLogEntry,
   MosaicLayout,
   MosaicPlan,
+  MotionCategory,
   MotionEvent,
   MotionSensitivity,
   PtzAction,
@@ -42,6 +55,15 @@ import type {
 } from '../types/hub';
 import {EmapPanel} from './EmapPanel';
 import {PtzPanel} from './PtzPanel';
+
+const MOTION_CATEGORY_ICONS: Record<MotionCategory, typeof User> = {
+  person: User,
+  car: Car,
+  bicycle: Bike,
+  motorcycle: Motorbike,
+  animal: PawPrint,
+  other: HelpCircle,
+};
 
 interface CamerasModuleProps {
   cameras: CameraDevice[];
@@ -53,6 +75,17 @@ interface CamerasModuleProps {
   onDeleteMotionEvent?: (id: string) => void;
   onClearMotionEvents?: (cameraId?: string) => void;
   onGetMotionSnapshotUrl?: (path: string) => string;
+  onClassifyPendingMotion?: (force?: boolean) => Promise<unknown>;
+  onUpdateMotionCategory?: (eventId: string, category: MotionCategory) => Promise<unknown>;
+  onFetchMotionClassifyStatus?: () => Promise<{
+    running: boolean;
+    queued: number;
+    processed: number;
+    total: number;
+    pendingCount: number;
+    modelReady: boolean;
+    modelError: string | null;
+  }>;
   showAddModal: boolean;
   onOpenAddModal: () => void;
   onCloseAddModal: () => void;
@@ -184,6 +217,9 @@ export function CamerasModule({
   onDeleteMotionEvent,
   onClearMotionEvents,
   onGetMotionSnapshotUrl,
+  onClassifyPendingMotion,
+  onUpdateMotionCategory,
+  onFetchMotionClassifyStatus,
   onBatchRecord,
   onSwitchQuality,
   onSendPtz,
@@ -224,8 +260,46 @@ export function CamerasModule({
   >({});
   const [streamErrors, setStreamErrors] = useState<Record<string, string | null>>({});
   const [motionCamFilter, setMotionCamFilter] = useState<string>('all');
+  const [motionCategoryFilter, setMotionCategoryFilter] = useState<'all' | 'unclassified' | MotionCategory>('all');
+  const [classifyStatus, setClassifyStatus] = useState<{
+    running: boolean;
+    queued: number;
+    processed: number;
+    total: number;
+    pendingCount: number;
+    modelReady: boolean;
+    modelError: string | null;
+  } | null>(null);
   const [previewMotionEvent, setPreviewMotionEvent] = useState<MotionEvent | null>(null);
   const blobUrlsRef = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    if (activeTab !== 'events' || !onFetchMotionClassifyStatus) return;
+    let cancelled = false;
+    const poll = () => {
+      onFetchMotionClassifyStatus()
+        .then((st) => {
+          if (!cancelled) setClassifyStatus(st);
+        })
+        .catch(() => {
+          // ignore transient error
+        });
+    };
+    poll();
+    const timer = window.setInterval(poll, classifyStatus?.running ? 1200 : 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTab, classifyStatus?.running, onFetchMotionClassifyStatus]);
+
+  useEffect(() => {
+    if (!previewMotionEvent) return;
+    const updated = motionEvents.find((e) => e.id === previewMotionEvent.id);
+    if (updated && updated !== previewMotionEvent) {
+      setPreviewMotionEvent(updated);
+    }
+  }, [motionEvents, previewMotionEvent]);
 
   // SIM Next Mosaic & Tour state
   const [layout, setLayout] = useState<MosaicLayout>('2x2');
@@ -1728,12 +1802,43 @@ export function CamerasModule({
                     Detecções de Movimento
                   </h2>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Análise automática contínua em baixa carga de CPU com captura de foto no
-                    instante do movimento.
+                    Detecção contínua com classificação automática local por categoria (pessoas,
+                    carros, bicicletas, motos e animais).
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {onClassifyPendingMotion && (() => {
+                  const pendingCnt = motionEvents.filter(
+                    (e) => Boolean(e.snapshotUrl) && !isMotionCategory(e.category),
+                  ).length;
+                  const isRunning = Boolean(classifyStatus?.running);
+                  if (!isRunning && pendingCnt === 0) return null;
+                  return (
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => {
+                        void onClassifyPendingMotion(false).then(() => {
+                          onFetchMotionClassifyStatus?.().then(setClassifyStatus).catch(() => {});
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-300 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-800 hover:bg-indigo-100 disabled:opacity-70 whitespace-nowrap dark:border-indigo-800 dark:bg-indigo-950/50 dark:text-indigo-200 dark:hover:bg-indigo-950/80"
+                    >
+                      {isRunning ? (
+                        <>
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Classificando {classifyStatus?.processed ?? 0}/{classifyStatus?.total ?? pendingCnt}
+                        </>
+                      ) : (
+                        <>
+                          <ScanSearch className="h-3.5 w-3.5" />
+                          Classificar fotos ({pendingCnt})
+                        </>
+                      )}
+                    </button>
+                  );
+                })()}
                 <select
                   aria-label="Filtrar detecções por câmera"
                   value={motionCamFilter}
@@ -1761,6 +1866,14 @@ export function CamerasModule({
                 )}
               </div>
             </div>
+
+            {classifyStatus?.modelError && (
+              <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-[11px] text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
+                Classificação automática indisponível no momento: {classifyStatus.modelError} (você
+                pode clicar em <strong>Classificar fotos</strong> para tentar novamente ou escolher a
+                categoria ao abrir cada imagem.)
+              </div>
+            )}
 
             {/* Controle rápido por câmera */}
             {cameras.length > 0 && (
@@ -1823,73 +1936,232 @@ export function CamerasModule({
               </div>
             )}
 
-            {/* Lista de detecções */}
+            {/* Filtros por categoria + Lista de detecções */}
             {(() => {
-              const filtered =
+              const byCam =
                 motionCamFilter === 'all'
                   ? motionEvents
                   : motionEvents.filter((e) => e.cameraId === motionCamFilter);
-              if (filtered.length === 0) {
-                return (
-                  <p className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                    Nenhuma detecção de movimento registrada ainda para este filtro. Quando houver
-                    movimento nas câmeras com detecção ativa, a foto e o horário aparecerão aqui.
-                  </p>
-                );
+
+              const categoryCounts: Record<MotionCategory, number> = {
+                person: 0,
+                car: 0,
+                bicycle: 0,
+                motorcycle: 0,
+                animal: 0,
+                other: 0,
+              };
+              let unclassifiedCount = 0;
+
+              for (const ev of byCam) {
+                const cats =
+                  ev.categories && ev.categories.length > 0
+                    ? ev.categories.filter(isMotionCategory)
+                    : isMotionCategory(ev.category)
+                      ? [ev.category]
+                      : [];
+                if (cats.length === 0) {
+                  unclassifiedCount += 1;
+                } else {
+                  for (const c of new Set(cats)) {
+                    categoryCounts[c] += 1;
+                  }
+                }
               }
+
+              const filtered = byCam.filter((ev) => {
+                if (motionCategoryFilter === 'all') return true;
+                if (motionCategoryFilter === 'unclassified') {
+                  return !isMotionCategory(ev.category) && !(ev.categories && ev.categories.length > 0);
+                }
+                return (
+                  ev.category === motionCategoryFilter ||
+                  Boolean(ev.categories?.includes(motionCategoryFilter))
+                );
+              });
+
               return (
-                <div className="grid grid-cols-1 gap-3 p-5 sm:grid-cols-2 lg:grid-cols-3">
-                  {filtered.map((ev) => {
-                    const snapSrc = ev.snapshotUrl
-                      ? onGetMotionSnapshotUrl
-                        ? onGetMotionSnapshotUrl(ev.snapshotUrl)
-                        : ev.snapshotUrl
-                      : null;
-                    const sensText =
-                      ev.sensitivity === 'high'
-                        ? 'Alta'
-                        : ev.sensitivity === 'low'
-                          ? 'Baixa'
-                          : 'Média';
-                    return (
-                      <div
-                        key={ev.id}
-                        className="flex flex-col overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950/50"
-                      >
+                <>
+                  {/* Barra de categorias */}
+                  <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-100 px-5 py-3 dark:border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setMotionCategoryFilter('all')}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        motionCategoryFilter === 'all'
+                          ? 'border-slate-900 bg-slate-900 text-white dark:border-slate-100 dark:bg-slate-100 dark:text-slate-900'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      Todos
+                      <span className="font-mono text-[10px] tabular-nums opacity-80">
+                        {byCam.length}
+                      </span>
+                    </button>
+
+                    {MOTION_CATEGORY_ORDER.map((cat) => {
+                      const meta = MOTION_CATEGORY_META[cat];
+                      const Icon = MOTION_CATEGORY_ICONS[cat];
+                      const active = motionCategoryFilter === cat;
+                      return (
                         <button
+                          key={cat}
                           type="button"
-                          disabled={!snapSrc}
-                          onClick={() => snapSrc && setPreviewMotionEvent(ev)}
-                          className="relative aspect-video w-full overflow-hidden bg-slate-100 text-left dark:bg-slate-800"
+                          onClick={() => setMotionCategoryFilter(active ? 'all' : cat)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                            active ? meta.chipActiveCls : meta.chipIdleCls
+                          }`}
                         >
-                          {snapSrc ? (
-                            <img
-                              src={snapSrc}
-                              alt={`Movimento em ${ev.cameraName}`}
-                              className="h-full w-full object-cover transition-transform hover:scale-[1.02]"
-                            />
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center text-xs text-slate-400">
-                              Sem foto capturada
-                            </div>
-                          )}
-                          <span className="absolute right-2 top-2 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
-                            {ev.intensity.toFixed(1)}%
+                          <Icon className="h-3.5 w-3.5" />
+                          {meta.pluralLabel}
+                          <span className="font-mono text-[10px] tabular-nums opacity-80">
+                            {categoryCounts[cat]}
                           </span>
                         </button>
-                        <div className="flex items-start justify-between gap-2 p-3">
-                          <div className="min-w-0">
-                            <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
-                              {ev.cameraName}
-                            </p>
-                            <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                              {ev.room} · Sens. {sensText}
-                            </p>
-                            <p className="mt-1 font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
-                              {new Date(ev.timestamp).toLocaleString('pt-BR')}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1 shrink-0">
+                      );
+                    })}
+
+                    {unclassifiedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMotionCategoryFilter(
+                            motionCategoryFilter === 'unclassified' ? 'all' : 'unclassified',
+                          )
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors whitespace-nowrap ${
+                          motionCategoryFilter === 'unclassified'
+                            ? 'border-amber-600 bg-amber-600 text-white'
+                            : 'border-dashed border-slate-300 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        Pendentes
+                        <span className="font-mono text-[10px] tabular-nums opacity-80">
+                          {unclassifiedCount}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {filtered.length === 0 ? (
+                    <p className="p-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                      {motionCategoryFilter === 'all'
+                        ? 'Nenhuma detecção de movimento registrada ainda para este filtro. Quando houver movimento nas câmeras com detecção ativa, a foto e o horário aparecerão aqui.'
+                        : `Nenhuma detecção encontrada na categoria "${
+                            motionCategoryFilter === 'unclassified'
+                              ? 'Pendentes'
+                              : MOTION_CATEGORY_META[motionCategoryFilter].pluralLabel
+                          }".`}
+                    </p>
+                  ) : (
+                    <div className="grid grid-cols-1 gap-3 p-5 sm:grid-cols-2 lg:grid-cols-3">
+                      {filtered.map((ev) => {
+                        const snapSrc = ev.snapshotUrl
+                          ? onGetMotionSnapshotUrl
+                            ? onGetMotionSnapshotUrl(ev.snapshotUrl)
+                            : ev.snapshotUrl
+                          : null;
+                        const sensText =
+                          ev.sensitivity === 'high'
+                            ? 'Alta'
+                            : ev.sensitivity === 'low'
+                              ? 'Baixa'
+                              : 'Média';
+                        const evCats =
+                          ev.categories && ev.categories.length > 0
+                            ? ev.categories.filter(isMotionCategory)
+                            : isMotionCategory(ev.category)
+                              ? [ev.category]
+                              : [];
+                        const primaryCat = evCats[0];
+                        const extraCats = evCats.slice(1, 3);
+                        const primaryScore = primaryCat
+                          ? ev.detections?.find((d) => d.category === primaryCat)?.score
+                          : undefined;
+
+                        return (
+                          <div
+                            key={ev.id}
+                            className="flex flex-col overflow-hidden rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-950/50"
+                          >
+                            <button
+                              type="button"
+                              disabled={!snapSrc}
+                              onClick={() => snapSrc && setPreviewMotionEvent(ev)}
+                              className="relative aspect-video w-full overflow-hidden bg-slate-100 text-left dark:bg-slate-800"
+                            >
+                              {snapSrc ? (
+                                <img
+                                  src={snapSrc}
+                                  alt={`Movimento em ${ev.cameraName}`}
+                                  className="h-full w-full object-cover transition-transform hover:scale-[1.02]"
+                                />
+                              ) : (
+                                <div className="flex h-full w-full items-center justify-center text-xs text-slate-400">
+                                  Sem foto capturada
+                                </div>
+                              )}
+
+                              {/* Selos de categoria no canto superior esquerdo */}
+                              <div className="absolute left-2 top-2 flex flex-wrap items-center gap-1 max-w-[75%]">
+                                {primaryCat ? (
+                                  <>
+                                    {(() => {
+                                      const meta = MOTION_CATEGORY_META[primaryCat];
+                                      const Icon = MOTION_CATEGORY_ICONS[primaryCat];
+                                      return (
+                                        <span
+                                          className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold shadow-sm ${meta.badgeCls}`}
+                                        >
+                                          <Icon className="h-3 w-3" />
+                                          {meta.label}
+                                          {primaryScore ? (
+                                            <span className="font-mono text-[9px] opacity-85 tabular-nums">
+                                              {Math.round(primaryScore * 100)}%
+                                            </span>
+                                          ) : null}
+                                        </span>
+                                      );
+                                    })()}
+                                    {extraCats.map((ec) => {
+                                      const meta = MOTION_CATEGORY_META[ec];
+                                      const Icon = MOTION_CATEGORY_ICONS[ec];
+                                      return (
+                                        <span
+                                          key={`${ev.id}-${ec}`}
+                                          title={meta.label}
+                                          className={`inline-flex items-center gap-0.5 rounded border px-1.5 py-0.5 text-[10px] font-medium shadow-sm ${meta.badgeCls}`}
+                                        >
+                                          <Icon className="h-2.5 w-2.5" />
+                                        </span>
+                                      );
+                                    })}
+                                  </>
+                                ) : ev.classificationStatus === 'pending' && classifyStatus?.running ? (
+                                  <span className="inline-flex items-center gap-1 rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+                                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    Analisando...
+                                  </span>
+                                ) : null}
+                              </div>
+
+                              <span className="absolute right-2 top-2 rounded bg-black/65 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-300 tabular-nums">
+                                {ev.intensity.toFixed(1)}%
+                              </span>
+                            </button>
+                            <div className="flex items-start justify-between gap-2 p-3">
+                              <div className="min-w-0">
+                                <p className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                  {ev.cameraName}
+                                </p>
+                                <p className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                  {ev.room} · Sens. {sensText}
+                                </p>
+                                <p className="mt-1 font-mono text-[10px] text-slate-500 tabular-nums dark:text-slate-400">
+                                  {new Date(ev.timestamp).toLocaleString('pt-BR')}
+                                </p>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
                             {(onOpenMotionInTimeline || onViewRecordings) && (
                               <button
                                 type="button"
@@ -1917,10 +2189,12 @@ export function CamerasModule({
                             )}
                           </div>
                         </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                          </div>
+                      );
+                    })}
+                    </div>
+                  )}
+                </>
               );
             })()}
           </div>
@@ -1995,7 +2269,31 @@ export function CamerasModule({
                   · {new Date(previewMotionEvent.timestamp).toLocaleString('pt-BR')}
                 </p>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {onUpdateMotionCategory && (
+                  <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300">
+                    Categoria:
+                    <select
+                      value={isMotionCategory(previewMotionEvent.category) ? previewMotionEvent.category : ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (isMotionCategory(val)) {
+                          void onUpdateMotionCategory(previewMotionEvent.id, val);
+                        }
+                      }}
+                      className="rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100"
+                    >
+                      <option value="" disabled>
+                        Selecionar...
+                      </option>
+                      {MOTION_CATEGORY_ORDER.map((cat) => (
+                        <option key={cat} value={cat}>
+                          {MOTION_CATEGORY_META[cat].label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 {onViewRecordings && (
                   <button
                     type="button"
