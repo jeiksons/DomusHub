@@ -90,7 +90,9 @@ export function ClimateModule({
     let cancelled = false;
     onGetSuggestedSubnet()
       .then((subnet) => {
-        if (!cancelled && subnet) setSubnetInput(subnet);
+        if (!cancelled && subnet && !subnet.startsWith('169.254.')) {
+          setSubnetInput(subnet);
+        }
       })
       .catch(() => {
         // keep default subnet
@@ -100,7 +102,8 @@ export function ClimateModule({
     };
   }, [onGetSuggestedSubnet, showScanner]);
 
-  const handleRunScan = async () => {
+  const handleRunScan = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!onScanNetwork || scanning) return;
     setScanning(true);
     setScanError(null);
@@ -184,12 +187,15 @@ export function ClimateModule({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            <form onSubmit={handleRunScan} className="flex flex-wrap items-center gap-2">
               <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-950">
                 <input
                   type="text"
                   value={subnetInput}
-                  onChange={(e) => setSubnetInput(e.target.value)}
+                  onChange={(e) => {
+                    setSubnetInput(e.target.value);
+                    if (scanError) setScanError(null);
+                  }}
                   placeholder="192.168.0"
                   aria-label="Prefixo da sub-rede"
                   className="w-28 bg-transparent px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:outline-none dark:text-slate-100"
@@ -200,9 +206,8 @@ export function ClimateModule({
               </div>
 
               <button
-                type="button"
+                type="submit"
                 disabled={scanning}
-                onClick={handleRunScan}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
               >
                 {scanning ? (
@@ -226,7 +231,7 @@ export function ClimateModule({
               >
                 <X className="h-4 w-4" />
               </button>
-            </div>
+            </form>
           </div>
 
           <div className="p-5">
@@ -277,7 +282,7 @@ export function ClimateModule({
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
                     {scanResult.found.map((hit) => {
                       const alreadyRegistered =
-                        hit.alreadyAdded || devices.some((d) => d.endpoint.includes(hit.ip));
+                        hit.alreadyAdded || devices.some((d) => (d.endpoint || '').includes(hit.ip));
                       return (
                         <div
                           key={`${hit.ip}:${hit.port}`}

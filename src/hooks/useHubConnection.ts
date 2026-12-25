@@ -175,24 +175,66 @@ export function useHubConnection(customBaseUrl: string) {
   );
 
   const getClimateSuggestedSubnet = useCallback(async (): Promise<string> => {
-    const res = await fetch(buildHttpUrl('/api/climate/subnet'));
-    if (!res.ok) return '192.168.0';
-    const data = (await res.json()) as {subnet?: string};
-    return data.subnet || '192.168.0';
+    try {
+      const res = await fetch(buildHttpUrl('/api/climate/subnet'));
+      if (!res.ok) return '192.168.0';
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) return '192.168.0';
+      const data = (await res.json()) as {subnet?: string};
+      if (!data.subnet || data.subnet.startsWith('169.254.')) return '192.168.0';
+      return data.subnet;
+    } catch {
+      return '192.168.0';
+    }
   }, [buildHttpUrl]);
 
   const scanClimateOnLan = useCallback(
     async (subnet?: string): Promise<ClimateScanResponse> => {
-      const res = await fetch(buildHttpUrl('/api/climate/scan'), {
-        method: 'POST',
-        headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify(subnet ? {subnet} : {}),
-      });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error((err as {error?: string}).error || `Erro HTTP ${res.status}`);
+      let res: Response;
+      try {
+        res = await fetch(buildHttpUrl('/api/climate/scan'), {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(subnet ? {subnet} : {}),
+        });
+      } catch {
+        throw new Error(
+          'Não foi possível conectar ao servidor do DomusHub para iniciar a busca. Verifique se o serviço está ativo.',
+        );
       }
-      return (await res.json()) as ClimateScanResponse;
+
+      const rawText = await res.text().catch(() => '');
+      let parsed: Partial<ClimateScanResponse> & {error?: string; message?: string} | null = null;
+      if (rawText) {
+        try {
+          parsed = JSON.parse(rawText) as Partial<ClimateScanResponse> & {
+            error?: string;
+            message?: string;
+          };
+        } catch {
+          parsed = null;
+        }
+      }
+
+      if (!res.ok) {
+        if (parsed?.error || parsed?.message) {
+          throw new Error(parsed.error || parsed.message);
+        }
+        if (res.status === 404) {
+          throw new Error(
+            'A rota de busca de ar-condicionados (/api/climate/scan) não existe neste servidor ainda. Atualize o código e reinicie o serviço.',
+          );
+        }
+        throw new Error(`Erro HTTP ${res.status} ao escanear a rede.`);
+      }
+
+      if (!parsed || !Array.isArray(parsed.found) || !parsed.subnet) {
+        throw new Error(
+          'Resposta inválida do servidor ao buscar ar-condicionados. Verifique se o DomusHub está atualizado e reiniciado.',
+        );
+      }
+
+      return parsed as ClimateScanResponse;
     },
     [buildHttpUrl],
   );

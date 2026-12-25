@@ -2716,31 +2716,55 @@ function captureRtspSnapshot(camId: string, rtspUrl: string): Promise<string> {
 function detectLocalSubnet(): string {
   const interfaces = os.networkInterfaces();
   const candidates: string[] = [];
+  const secondary: string[] = [];
   for (const entries of Object.values(interfaces)) {
     if (!entries) continue;
     for (const info of entries) {
       if (info.family !== 'IPv4' || info.internal) continue;
       const parts = info.address.split('.');
       if (parts.length !== 4) continue;
+      const first = Number(parts[0]);
+      const second = Number(parts[1]);
+      // Skip link-local APIPA addresses (169.254.x.x)
+      if (first === 169 && second === 254) continue;
       const prefix = `${parts[0]}.${parts[1]}.${parts[2]}`;
       // Prefer typical home LAN ranges over Docker bridge subnets
-      if (parts[0] === '192' && parts[1] === '168') {
+      if (first === 192 && second === 168) {
         return prefix;
       }
-      if (parts[0] === '10') {
-        candidates.unshift(prefix);
-      } else {
+      if (first === 10) {
         candidates.push(prefix);
+      } else if (first === 172 && second >= 16 && second <= 31) {
+        secondary.push(prefix);
       }
     }
   }
-  return candidates[0] ?? '192.168.0';
+  return candidates[0] ?? secondary[0] ?? '192.168.0';
 }
 
 function isValidSubnetPrefix(raw: string): boolean {
   const parts = raw.trim().split('.');
   if (parts.length !== 3) return false;
   return parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255);
+}
+
+function normalizeSubnetPrefix(raw: string): string | null {
+  const cleaned = raw
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/.*$/, '')
+    .replace(/\.\*$/, '')
+    .replace(/\.+$/, '');
+  if (!cleaned) return null;
+  if (isValidSubnetPrefix(cleaned)) return cleaned;
+  const parts = cleaned.split('.');
+  if (
+    parts.length === 4 &&
+    parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) >= 0 && Number(p) <= 255)
+  ) {
+    return `${parts[0]}.${parts[1]}.${parts[2]}`;
+  }
+  return null;
 }
 
 function probeTcpPort(ip: string, port: number, timeoutMs = 450): Promise<number | null> {
@@ -2844,80 +2868,91 @@ function discoverBroadlinkUdp(
     });
 
     socket.on('message', (msg, rinfo) => {
-      if (!msg || msg.length < 0x40) return;
-      const key = `${rinfo.address}:80`;
-      if (found.has(key)) return;
-
-      const devType = msg.readUInt16LE(0x34);
-      const macBytes = Array.from(msg.subarray(0x3a, 0x40)).reverse();
-      const mac = macBytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
-      const label = getBroadlinkDeviceLabel(devType);
-
-      let deviceName = label;
-      if (msg.length > 0x40) {
-        const rawName = msg.subarray(0x40).toString('utf8').split('\0')[0]?.trim();
-        if (rawName && /^[\x20-\x7E\u00C0-\u00FF]+$/.test(rawName)) {
-          deviceName = `${rawName} (${label})`;
-        }
-      }
-
-      found.set(key, {
-        ip: rinfo.address,
-        port: 80,
-        latencyMs: Math.max(1, Date.now() - startedAt),
-        protocol: 'Broadlink IR',
-        brand: label,
-        suggestedName: deviceName,
-        endpoint: `broadlink://${rinfo.address}:80`,
-        mac,
-        note: `Dispositivo Broadlink IR detectado via UDP 80 (tipo 0x${devType.toString(16)})`,
-      });
-    });
-
-    socket.bind(0, () => {
-      if (!socket || closed) return;
       try {
-        socket.setBroadcast(true);
-        const addr = socket.address();
-        const localPort = typeof addr === 'object' && addr ? addr.port : 0;
-        const localIp = detectLocalIpv4Address(subnetPrefix);
-        const ipOctets = localIp.split('.').map((o) => Number(o) || 0);
+        if (!msg || msg.length < 0x40) return;
+        const key = `${rinfo.address}:80`;
+        if (found.has(key)) return;
 
-        const packet = Buffer.alloc(0x30, 0);
-        const now = new Date();
-        const tzOffset = -now.getTimezoneOffset() / 60;
-        packet.writeInt32LE(tzOffset, 0x08);
-        packet.writeUInt16LE(now.getFullYear(), 0x0c);
-        packet[0x0e] = now.getMinutes();
-        packet[0x0f] = now.getHours();
-        packet[0x10] = now.getFullYear() - 2000;
-        packet[0x11] = now.getDay() === 0 ? 7 : now.getDay();
-        packet[0x12] = now.getDate();
-        packet[0x13] = now.getMonth() + 1;
-        packet[0x18] = ipOctets[0] ?? 0;
-        packet[0x19] = ipOctets[1] ?? 0;
-        packet[0x1a] = ipOctets[2] ?? 0;
-        packet[0x1b] = ipOctets[3] ?? 0;
-        packet.writeUInt16LE(localPort, 0x1c);
-        packet[0x26] = 0x06;
+        const devType = msg.readUInt16LE(0x34);
+        const macBytes = Array.from(msg.subarray(0x3a, 0x40)).reverse();
+        const mac = macBytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join(':');
+        const label = getBroadlinkDeviceLabel(devType);
 
-        let checksum = 0xbeaf;
-        for (let i = 0; i < packet.length; i++) {
-          checksum = (checksum + packet[i]) & 0xffff;
+        let deviceName = label;
+        if (msg.length > 0x40) {
+          const rawName = msg.subarray(0x40).toString('utf8').split('\0')[0]?.trim();
+          if (rawName && /^[\x20-\x7E\u00C0-\u00FF]+$/.test(rawName)) {
+            deviceName = `${rawName} (${label})`;
+          }
         }
-        packet.writeUInt16LE(checksum, 0x20);
 
-        const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
-        for (const target of targets) {
-          socket.send(packet, 0, packet.length, 80, target, () => {
-            // ignore broadcast send errors on isolated interfaces
-          });
-        }
+        found.set(key, {
+          ip: rinfo.address,
+          port: 80,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          protocol: 'Broadlink IR',
+          brand: label,
+          suggestedName: deviceName,
+          endpoint: `broadlink://${rinfo.address}:80`,
+          mac,
+          note: `Dispositivo Broadlink IR detectado via UDP 80 (tipo 0x${devType.toString(16)})`,
+        });
       } catch {
-        // ignore setup errors and finish after timeout
+        // ignore malformed UDP response
       }
-      timer = setTimeout(finish, timeoutMs);
     });
+
+    timer = setTimeout(finish, timeoutMs + 250);
+
+    try {
+      socket.bind(0, () => {
+        if (!socket || closed) return;
+        try {
+          socket.setBroadcast(true);
+          const addr = socket.address();
+          const localPort = typeof addr === 'object' && addr ? addr.port : 0;
+          const localIp = detectLocalIpv4Address(subnetPrefix);
+          const ipOctets = localIp.split('.').map((o) => Number(o) || 0);
+
+          const packet = Buffer.alloc(0x30, 0);
+          const now = new Date();
+          const tzOffset = Math.trunc(-now.getTimezoneOffset() / 60);
+          packet.writeInt32LE(tzOffset, 0x08);
+          packet.writeUInt16LE(now.getFullYear(), 0x0c);
+          packet[0x0e] = now.getMinutes();
+          packet[0x0f] = now.getHours();
+          packet[0x10] = now.getFullYear() - 2000;
+          packet[0x11] = now.getDay() === 0 ? 7 : now.getDay();
+          packet[0x12] = now.getDate();
+          packet[0x13] = now.getMonth() + 1;
+          packet[0x18] = ipOctets[0] ?? 0;
+          packet[0x19] = ipOctets[1] ?? 0;
+          packet[0x1a] = ipOctets[2] ?? 0;
+          packet[0x1b] = ipOctets[3] ?? 0;
+          packet.writeUInt16LE(localPort, 0x1c);
+          packet[0x26] = 0x06;
+
+          let checksum = 0xbeaf;
+          for (let i = 0; i < packet.length; i++) {
+            checksum = (checksum + packet[i]) & 0xffff;
+          }
+          packet.writeUInt16LE(checksum, 0x20);
+
+          const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
+          for (const target of targets) {
+            socket.send(packet, 0, packet.length, 80, target, () => {
+              // ignore broadcast send errors on isolated interfaces
+            });
+          }
+        } catch {
+          // ignore setup errors and finish after timeout
+        }
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(finish, timeoutMs);
+      });
+    } catch {
+      finish();
+    }
   });
 }
 
@@ -2985,22 +3020,29 @@ function discoverGreeUdp(
       }
     });
 
-    socket.bind(0, () => {
-      if (!socket || closed) return;
-      try {
-        socket.setBroadcast(true);
-        const payload = Buffer.from(JSON.stringify({t: 'scan'}));
-        const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
-        for (const target of targets) {
-          socket.send(payload, 0, payload.length, 7000, target, () => {
-            // ignore broadcast send errors
-          });
+    timer = setTimeout(finish, timeoutMs + 250);
+
+    try {
+      socket.bind(0, () => {
+        if (!socket || closed) return;
+        try {
+          socket.setBroadcast(true);
+          const payload = Buffer.from(JSON.stringify({t: 'scan'}));
+          const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
+          for (const target of targets) {
+            socket.send(payload, 0, payload.length, 7000, target, () => {
+              // ignore broadcast send errors
+            });
+          }
+        } catch {
+          // ignore setup errors
         }
-      } catch {
-        // ignore setup errors
-      }
-      timer = setTimeout(finish, timeoutMs);
-    });
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(finish, timeoutMs);
+      });
+    } catch {
+      finish();
+    }
   });
 }
 
@@ -3883,37 +3925,43 @@ async function startServer(): Promise<void> {
   });
 
   app.post('/api/climate/scan', async (req, res) => {
-    const requested = typeof req.body?.subnet === 'string' ? req.body.subnet.trim() : '';
-    const subnet = requested ? requested.replace(/\.0\/24$/, '').replace(/\.$/, '') : detectLocalSubnet();
+    try {
+      const requested = typeof req.body?.subnet === 'string' ? req.body.subnet.trim() : '';
+      const subnet = requested ? normalizeSubnetPrefix(requested) : detectLocalSubnet();
 
-    if (!isValidSubnetPrefix(subnet)) {
-      res.status(400).json({error: 'Sub-rede inválida. Use o formato 192.168.0'});
-      return;
+      if (!subnet) {
+        res.status(400).json({error: 'Sub-rede inválida. Use o formato 192.168.0 (ex.: 192.168.0 ou 192.168.0.0/24).'});
+        return;
+      }
+
+      const started = Date.now();
+      const hits = await scanLanForClimateDevices(subnet);
+      const existingEndpoints = hubState.climate.map((d) => d.endpoint || '');
+      const found: ClimateScanResult[] = hits.map((hit) => ({
+        ...hit,
+        alreadyAdded: existingEndpoints.some((ep) => ep.includes(hit.ip)),
+      }));
+      const durationMs = Date.now() - started;
+
+      const log = appendLog(
+        'Clima',
+        'Scanner LAN',
+        `Varredura de ar-condicionados em ${subnet}.0/24 concluída: ${found.length} dispositivo(s)`,
+        `${durationMs} ms · Tuya 6668, Midea 6444, Samsung 2878, Gree UDP 7000, Broadlink UDP 80`,
+      );
+      broadcastStateUpdate(log);
+
+      res.json({
+        subnet,
+        scannedAt: nowIso(),
+        durationMs,
+        found,
+      });
+    } catch (err) {
+      console.error('[climate/scan] Erro ao escanear rede:', err);
+      const detail = err instanceof Error ? err.message : 'Erro interno ao escanear a rede.';
+      res.status(500).json({error: `Falha na varredura de ar-condicionados: ${detail}`});
     }
-
-    const started = Date.now();
-    const hits = await scanLanForClimateDevices(subnet);
-    const existingEndpoints = hubState.climate.map((d) => d.endpoint);
-    const found: ClimateScanResult[] = hits.map((hit) => ({
-      ...hit,
-      alreadyAdded: existingEndpoints.some((ep) => ep.includes(hit.ip)),
-    }));
-    const durationMs = Date.now() - started;
-
-    const log = appendLog(
-      'Clima',
-      'Scanner LAN',
-      `Varredura de ar-condicionados em ${subnet}.0/24 concluída: ${found.length} dispositivo(s)`,
-      `${durationMs} ms · Tuya 6668, Midea 6444, Samsung 2878, Gree UDP 7000, Broadlink UDP 80`,
-    );
-    broadcastStateUpdate(log);
-
-    res.json({
-      subnet,
-      scannedAt: nowIso(),
-      durationMs,
-      found,
-    });
   });
 
   app.post('/api/climate/:id/command', (req, res) => {
