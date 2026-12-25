@@ -1434,10 +1434,11 @@ export function RecordingsModule({
                 return (
                   <div
                     key={item.id}
-                    className={`flex flex-col gap-2 px-5 py-3.5 transition-colors sm:flex-row sm:items-center sm:justify-between ${
+                    aria-current={isSelected ? 'true' : undefined}
+                    className={`flex flex-col gap-2 border-l-4 px-4 py-3.5 transition-colors sm:flex-row sm:items-center sm:justify-between ${
                       isSelected
-                        ? 'bg-slate-100/90 dark:bg-slate-800/80'
-                        : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        ? 'border-l-red-600 bg-red-50/90 dark:border-l-red-500 dark:bg-red-950/35'
+                        : 'border-l-transparent hover:bg-slate-50 dark:hover:bg-slate-800/40'
                     }`}
                   >
                     <button
@@ -1445,7 +1446,13 @@ export function RecordingsModule({
                       onClick={() => setSelectedId(item.id)}
                       className="flex min-w-0 flex-1 items-start gap-3 text-left"
                     >
-                      <span className="mt-0.5 rounded-lg border border-slate-200 bg-white p-2 text-slate-600 shrink-0 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300">
+                      <span
+                        className={`mt-0.5 rounded-lg border p-2 shrink-0 transition-colors ${
+                          isSelected
+                            ? 'border-red-600 bg-red-600 text-white dark:border-red-500 dark:bg-red-600'
+                            : 'border-slate-200 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                        }`}
+                      >
                         {item.isVideo ? (
                           <Film className="h-4 w-4" />
                         ) : (
@@ -1453,10 +1460,30 @@ export function RecordingsModule({
                         )}
                       </span>
                       <div className="min-w-0">
-                        <p className="truncate font-mono text-xs font-medium text-slate-900 dark:text-slate-100">
-                          {item.fileName}
-                        </p>
-                        <p className="mt-0.5 text-xs text-slate-500 font-mono tabular-nums dark:text-slate-400">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p
+                            className={`truncate font-mono text-xs ${
+                              isSelected
+                                ? 'font-semibold text-red-900 dark:text-red-200'
+                                : 'font-medium text-slate-900 dark:text-slate-100'
+                            }`}
+                          >
+                            {item.fileName}
+                          </p>
+                          {isSelected && (
+                            <span className="inline-flex items-center gap-1 rounded bg-red-600 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white">
+                              <span className="h-1.5 w-1.5 rounded-full bg-white animate-pulse" />
+                              {item.isVideo ? 'Assistindo' : 'Selecionada'}
+                            </span>
+                          )}
+                        </div>
+                        <p
+                          className={`mt-0.5 text-xs font-mono tabular-nums ${
+                            isSelected
+                              ? 'text-red-800/80 dark:text-red-200/75'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
                           {item.cameraName} · {new Date(item.modifiedAt).toLocaleString('pt-BR')} ·{' '}
                           {formatBytes(item.sizeBytes)}
                         </p>
@@ -1488,7 +1515,11 @@ export function RecordingsModule({
                             type="button"
                             onClick={() => setSelectedId(item.id)}
                             aria-label={`Reproduzir ${item.fileName}`}
-                            className="rounded-lg border border-slate-200 p-1.5 text-slate-700 hover:bg-white dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+                            className={`rounded-lg border p-1.5 transition-colors ${
+                              isSelected
+                                ? 'border-red-600 bg-red-600 text-white hover:bg-red-700'
+                                : 'border-slate-200 text-slate-700 hover:bg-white dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900'
+                            }`}
                           >
                             <Play className="h-3.5 w-3.5" />
                           </button>
@@ -1496,7 +1527,7 @@ export function RecordingsModule({
                             href={onGetDownloadUrl(item.cameraId, item.relativePath)}
                             download
                             aria-label={`Baixar ${item.fileName}`}
-                            className="rounded-lg border border-slate-200 p-1.5 text-slate-700 hover:bg-white dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+                            className="rounded-lg border border-slate-200 bg-white/80 p-1.5 text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-200 dark:hover:bg-slate-900"
                           >
                             <Download className="h-3.5 w-3.5" />
                           </a>
@@ -1504,7 +1535,7 @@ export function RecordingsModule({
                             type="button"
                             onClick={() => setConfirmDeleteId(item.id)}
                             aria-label={`Excluir ${item.fileName}`}
-                            className="rounded-lg border border-slate-200 p-1.5 text-slate-500 hover:bg-white hover:text-red-600 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-900"
+                            className="rounded-lg border border-slate-200 bg-white/80 p-1.5 text-slate-500 hover:bg-white hover:text-red-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:bg-slate-900"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
