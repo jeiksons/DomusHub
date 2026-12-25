@@ -181,8 +181,8 @@ export function ClimateModule({
                   Buscar Ar-Condicionados na Rede Local
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                  Procura por Tuya LAN (6668), Midea/Springer/Carrier (6444), Samsung (2878), Gree
-                  (UDP 7000) e Broadlink IR (UDP 80).
+                  Busca por Tuya (UDP 6666/6667 e TCP 6668), Midea/Springer/Carrier (6444/6445),
+                  Samsung (2878/8888), Gree (UDP 7000), Broadlink IR (UDP 80) e SSDP/UPnP.
                 </p>
               </div>
             </div>
@@ -249,9 +249,16 @@ export function ClimateModule({
             )}
 
             {scanning && (
-              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-600 dark:text-slate-300">
-                <Loader2 className="h-4 w-4 animate-spin text-sky-600 dark:text-sky-400" />
-                Verificando endereços em <span className="font-mono">{subnetInput}.0/24</span>...
+              <div className="flex flex-col items-center justify-center gap-1 py-6 text-center text-xs text-slate-600 dark:text-slate-300">
+                <div className="flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin text-sky-600 dark:text-sky-400" />
+                  Verificando endereços e ouvindo anúncios em{' '}
+                  <span className="font-mono">{subnetInput}.0/24</span>...
+                </div>
+                <span className="text-[11px] text-slate-400">
+                  Aguarde cerca de 5 segundos para capturar transmissões Tuya, Midea, Gree,
+                  Broadlink e SSDP.
+                </span>
               </div>
             )}
 
@@ -265,18 +272,31 @@ export function ClimateModule({
                 </div>
 
                 {scanResult.found.length === 0 ? (
-                  <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
-                    Nenhum ar-condicionado ou controle IR respondeu nessa faixa de rede. Aparelhos
-                    que usam apenas nuvem (como SmartThings mais novos ou LG ThinQ) não aparecem no
-                    scanner local — você pode cadastrá-los manualmente pelo botão{' '}
+                  <div className="space-y-2 rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                    <p>
+                      Nenhum ar-condicionado ou controle IR respondeu nessa faixa de rede. Alguns
+                      motivos comuns:
+                    </p>
+                    <ul className="list-disc space-y-1 pl-4 text-[11px]">
+                      <li>
+                        Modelos que operam <strong>apenas via nuvem</strong> (ex.: <strong>LG ThinQ</strong>,{' '}
+                        <strong>Samsung WindFree mais novos</strong> e alguns Electrolux/TCL) não
+                        abrem porta local para controle direto — use cadastro manual (SmartThings
+                        API) ou um controle IR (Broadlink/Tuya).
+                      </li>
+                      <li>
+                        Verifique se o servidor e o ar-condicionado estão na{' '}
+                        <strong>mesma sub-rede</strong> (sem rede de visitantes ou isolamento de
+                        clientes Wi-Fi / AP Isolation).
+                      </li>
+                    </ul>
                     <button
                       type="button"
                       onClick={onOpenAddModal}
                       className="font-semibold text-slate-900 underline dark:text-slate-100"
                     >
-                      Adicionar Ar-Condicionado
+                      Adicionar manualmente
                     </button>
-                    .
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
@@ -300,6 +320,11 @@ export function ClimateModule({
                                 {hit.ip}:{hit.port} · {hit.latencyMs} ms
                               </span>
                             </div>
+                            {hit.mac && (
+                              <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                ID / MAC: {hit.mac}
+                              </p>
+                            )}
                             {hit.note && (
                               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                                 {hit.note}

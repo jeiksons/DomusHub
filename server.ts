@@ -3046,6 +3046,383 @@ function discoverGreeUdp(
   });
 }
 
+const TUYA_UDP_KEY = crypto.createHash('md5').update('yGAdlopoPVldABfn').digest();
+
+function parseTuyaUdpPacket(msg: Buffer): {gwId?: string; ip?: string; version?: string; productKey?: string} | null {
+  if (!msg || msg.length < 20) return null;
+  // Tuya broadcast packets often start with 0x000055aa prefix and end with 0x0000aa55
+  let jsonText: string | null = null;
+  const startsWithMagic = msg.readUInt32BE(0) === 0x000055aa;
+
+  if (startsWithMagic) {
+    const payloadLen = msg.readUInt32BE(12);
+    const payloadStart = 20;
+    const payloadEnd = Math.min(msg.length - 8, 16 + payloadLen - 8);
+    if (payloadEnd > payloadStart) {
+      const slice = msg.subarray(payloadStart, payloadEnd);
+      const plain = slice.toString('utf8').trim();
+      if (plain.startsWith('{') && plain.endsWith('}')) {
+        jsonText = plain;
+      } else if (slice.length >= 16 && slice.length % 16 === 0) {
+        try {
+          const decipher = crypto.createDecipheriv('aes-128-ecb', TUYA_UDP_KEY, null);
+          decipher.setAutoPadding(true);
+          const decrypted = Buffer.concat([decipher.update(slice), decipher.final()])
+            .toString('utf8')
+            .trim();
+          if (decrypted.startsWith('{')) {
+            jsonText = decrypted;
+          }
+        } catch {
+          // leave jsonText null; caller can still record sender IP on valid magic header
+        }
+      }
+    }
+  } else {
+    const plain = msg.toString('utf8').trim();
+    if (plain.startsWith('{') && plain.endsWith('}')) {
+      jsonText = plain;
+    }
+  }
+
+  if (jsonText) {
+    try {
+      const parsed = JSON.parse(jsonText) as {
+        gwId?: string;
+        ip?: string;
+        version?: string;
+        productKey?: string;
+      };
+      if (parsed.gwId || parsed.ip || parsed.productKey) {
+        return parsed;
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  // Fallback for valid Tuya v3.4+ discovery header whose encryption differs
+  if (startsWithMagic && msg.length >= 48) {
+    return {};
+  }
+  return null;
+}
+
+function discoverTuyaUdp(
+  timeoutMs = 5200,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+    const startedAt = Date.now();
+    const sockets: dgram.Socket[] = [];
+    let closed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      for (const s of sockets) {
+        try {
+          s.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    const listenPort = (port: number) => {
+      let sock: dgram.Socket;
+      try {
+        sock = dgram.createSocket({type: 'udp4', reuseAddr: true});
+      } catch {
+        return;
+      }
+      sockets.push(sock);
+
+      sock.on('error', () => {
+        try {
+          sock.close();
+        } catch {
+          // ignore
+        }
+      });
+
+      sock.on('message', (msg, rinfo) => {
+        try {
+          const parsed = parseTuyaUdpPacket(msg);
+          if (!parsed) return;
+          const ip = typeof parsed.ip === 'string' && /^\d+\.\d+\.\d+\.\d+$/.test(parsed.ip)
+            ? parsed.ip
+            : rinfo.address;
+          const key = `${ip}:6668`;
+          const existing = found.get(key);
+          const idPart = parsed.gwId ? ` · id=${parsed.gwId}` : '';
+          const verPart = parsed.version ? ` v${parsed.version}` : '';
+          if (existing && (!parsed.gwId || existing.mac)) return;
+          found.set(key, {
+            ip,
+            port: 6668,
+            latencyMs: Math.max(1, Date.now() - startedAt),
+            protocol: 'Tuya LAN',
+            brand: `Tuya / Smart Life${verPart}`,
+            suggestedName: parsed.gwId
+              ? `Dispositivo Tuya (${ip.split('.')[3]})`
+              : `AC / IR Tuya (${ip.split('.')[3]})`,
+            endpoint: `${ip}:6668${idPart}`,
+            mac: parsed.gwId,
+            note: `Anúncio Tuya detectado via UDP ${port}${parsed.version ? ` (versão ${parsed.version})` : ''}.`,
+          });
+        } catch {
+          // ignore malformed broadcast
+        }
+      });
+
+      try {
+        sock.bind(port, '0.0.0.0');
+      } catch {
+        // port might be in use or restricted
+      }
+    };
+
+    listenPort(6666);
+    listenPort(6667);
+
+    if (sockets.length === 0) {
+      finish();
+      return;
+    }
+    timer = setTimeout(finish, timeoutMs);
+  });
+}
+
+function discoverMideaUdp(
+  subnetPrefix: string,
+  timeoutMs = 2000,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+    const startedAt = Date.now();
+    let closed = false;
+    let socket: dgram.Socket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    try {
+      socket = dgram.createSocket({type: 'udp4', reuseAddr: true});
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    socket.on('error', () => {
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      try {
+        if (!msg || msg.length < 32) return;
+        const isMideaHeader = msg[0] === 0x5a && msg[1] === 0x5a;
+        if (!isMideaHeader && !msg.toString('utf8').toLowerCase().includes('midea')) return;
+        const key = `${rinfo.address}:6444`;
+        if (found.has(key)) return;
+        found.set(key, {
+          ip: rinfo.address,
+          port: 6444,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          protocol: 'Tuya LAN',
+          brand: 'Midea / Springer / Carrier / Comfee',
+          suggestedName: `AC Midea/Springer (${rinfo.address.split('.')[3]})`,
+          endpoint: `midea://${rinfo.address}:6444`,
+          note: 'Resposta direta ao broadcast Midea/Springer/Carrier (UDP 6445/20086).',
+        });
+      } catch {
+        // ignore malformed packet
+      }
+    });
+
+    // Standard Midea LAN v2/v3 discovery packet
+    const discoveryPacket = Buffer.from(
+      '5a5a01114800920000000000000000000000000000000000000000000000000000000000000000007f75bd6b3e87643012979d22473c2a1b4b2a1953841118a3919c87a3b1457b93',
+      'hex',
+    );
+
+    timer = setTimeout(finish, timeoutMs + 250);
+
+    try {
+      socket.bind(0, () => {
+        if (!socket || closed) return;
+        try {
+          socket.setBroadcast(true);
+          const targets = [`${subnetPrefix}.255`, '255.255.255.255'];
+          for (const target of targets) {
+            for (const port of [6445, 20086]) {
+              socket.send(discoveryPacket, 0, discoveryPacket.length, port, target, () => {
+                // ignore broadcast send errors
+              });
+            }
+          }
+        } catch {
+          // ignore setup errors
+        }
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(finish, timeoutMs);
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
+function discoverSsdpClimateDevices(
+  timeoutMs = 2200,
+): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
+  return new Promise((resolve) => {
+    const found = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
+    const startedAt = Date.now();
+    let closed = false;
+    let socket: dgram.Socket | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const finish = () => {
+      if (closed) return;
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (socket) {
+        try {
+          socket.close();
+        } catch {
+          // ignore close errors
+        }
+      }
+      resolve(Array.from(found.values()));
+    };
+
+    try {
+      socket = dgram.createSocket({type: 'udp4', reuseAddr: true});
+    } catch {
+      resolve([]);
+      return;
+    }
+
+    socket.on('error', () => {
+      finish();
+    });
+
+    socket.on('message', (msg, rinfo) => {
+      try {
+        const text = msg.toString('utf8');
+        const lower = text.toLowerCase();
+        const strongClimateHit =
+          /aircon|air-condition|aircondition|windfree|hvac|daikin|midea|springer|carrier|comfee|gree|thinq|electrolux|elgin|fujitsu|hitachi|hisense|broadlink/.test(
+            lower,
+          );
+        const mediaOnly =
+          /renderingcontrol|avtransport|mediarenderer|mediaserver|dial-multiscreen|chromecast|roku|sonos|spotify/.test(
+            lower,
+          );
+        const samsungAcHit =
+          lower.includes('samsung') &&
+          /smartthings|aircon|ac-|climate|windfree|oic|alljoyn|device:ac/.test(lower);
+        const lgAcHit = lower.includes('lg') && /thinq|aircon|climate|ac/.test(lower);
+
+        if (!strongClimateHit && !samsungAcHit && !lgAcHit) return;
+        if (mediaOnly && !/aircon|air-condition|windfree|hvac|thinq/.test(lower)) return;
+
+        const key = `${rinfo.address}:1900`;
+        if (found.has(key)) return;
+
+        let brand = 'Ar-Condicionado Smart (SSDP)';
+        let protocol: ClimateScanResult['protocol'] = 'Tuya LAN';
+        let scheme = 'ac';
+        if (lower.includes('samsung') || lower.includes('smartthings') || lower.includes('windfree')) {
+          brand = 'Samsung Smart AC / SmartThings';
+          protocol = 'SmartThings API';
+          scheme = 'samsung';
+        } else if (lower.includes('lg') || lower.includes('thinq')) {
+          brand = 'LG ThinQ AC';
+          protocol = 'SmartThings API';
+          scheme = 'lg-thinq';
+        } else if (lower.includes('daikin')) {
+          brand = 'Daikin Smart AC';
+          scheme = 'daikin';
+        } else if (lower.includes('midea') || lower.includes('springer') || lower.includes('carrier')) {
+          brand = 'Midea / Springer / Carrier';
+          scheme = 'midea';
+        } else if (lower.includes('gree')) {
+          brand = 'Gree AC';
+          scheme = 'gree';
+        } else if (lower.includes('broadlink')) {
+          brand = 'Broadlink IR';
+          protocol = 'Broadlink IR';
+          scheme = 'broadlink';
+        }
+
+        const serverLine = text.match(/^server:\s*(.+)$/im)?.[1]?.trim();
+        found.set(key, {
+          ip: rinfo.address,
+          port: 1900,
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          protocol,
+          brand,
+          suggestedName: `${brand.split('/')[0].trim()} (${rinfo.address.split('.')[3]})`,
+          endpoint: `${scheme}://${rinfo.address}`,
+          note: serverLine
+            ? `Detectado via SSDP/UPnP: ${serverLine.slice(0, 80)}`
+            : 'Detectado via descoberta UPnP/SSDP na rede local.',
+        });
+      } catch {
+        // ignore malformed SSDP packet
+      }
+    });
+
+    const msearch = Buffer.from(
+      [
+        'M-SEARCH * HTTP/1.1',
+        'HOST: 239.255.255.250:1900',
+        'MAN: "ssdp:discover"',
+        'MX: 2',
+        'ST: ssdp:all',
+        '',
+        '',
+      ].join('\r\n'),
+    );
+
+    timer = setTimeout(finish, timeoutMs + 250);
+
+    try {
+      socket.bind(0, () => {
+        if (!socket || closed) return;
+        try {
+          socket.send(msearch, 0, msearch.length, 1900, '239.255.255.250', () => {
+            // ignore multicast send errors
+          });
+        } catch {
+          // ignore
+        }
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(finish, timeoutMs);
+      });
+    } catch {
+      finish();
+    }
+  });
+}
+
 async function scanLanForClimateDevices(
   subnetPrefix: string,
 ): Promise<Array<Omit<ClimateScanResult, 'alreadyAdded'>>> {
@@ -3081,15 +3458,27 @@ async function scanLanForClimateDevices(
       endpointScheme: 'samsung',
       note: 'Porta TCP 2878 aberta (API local Samsung Smart AC).',
     },
+    {
+      port: 8888,
+      protocol: 'SmartThings API',
+      brand: 'Samsung WindFree / Smart AC',
+      suggestedPrefix: 'AC Samsung WindFree',
+      endpointScheme: 'samsung',
+      note: 'Porta TCP 8888 aberta (Samsung WindFree / API local TLS).',
+    },
   ];
 
+  // Run passive Tuya UDP beacon listener (5.2s) and active broadcasts in parallel with TCP sweep
   const udpPromise = Promise.all([
-    discoverBroadlinkUdp(subnetPrefix, 1400),
-    discoverGreeUdp(subnetPrefix, 1400),
+    discoverBroadlinkUdp(subnetPrefix, 1800),
+    discoverGreeUdp(subnetPrefix, 1800),
+    discoverMideaUdp(subnetPrefix, 2000),
+    discoverSsdpClimateDevices(2200),
+    discoverTuyaUdp(5200),
   ]);
 
   const foundMap = new Map<string, Omit<ClimateScanResult, 'alreadyAdded'>>();
-  const hostsBatchSize = 42;
+  const hostsBatchSize = 64;
 
   for (let startHost = 1; startHost <= 254; startHost += hostsBatchSize) {
     const endHost = Math.min(254, startHost + hostsBatchSize - 1);
@@ -3098,7 +3487,7 @@ async function scanLanForClimateDevices(
       const ip = `${subnetPrefix}.${host}`;
       for (const profile of tcpProfiles) {
         probes.push(
-          probeTcpPort(ip, profile.port, 350).then((latencyMs) => {
+          probeTcpPort(ip, profile.port, 850).then((latencyMs) => {
             if (latencyMs === null) return null;
             return {
               ip,
@@ -3122,11 +3511,21 @@ async function scanLanForClimateDevices(
     }
   }
 
-  const [broadlinkHits, greeHits] = await udpPromise;
-  for (const hit of [...broadlinkHits, ...greeHits]) {
+  const [broadlinkHits, greeHits, mideaHits, ssdpHits, tuyaHits] = await udpPromise;
+  for (const hit of [...broadlinkHits, ...greeHits, ...mideaHits, ...ssdpHits, ...tuyaHits]) {
     const key = `${hit.ip}:${hit.port}`;
-    if (!foundMap.has(key)) {
+    const existing = foundMap.get(key);
+    if (!existing) {
       foundMap.set(key, hit);
+    } else if (!existing.mac && hit.mac) {
+      // Enrich TCP hit with ID/MAC discovered via UDP broadcast
+      foundMap.set(key, {
+        ...existing,
+        mac: hit.mac,
+        brand: hit.brand || existing.brand,
+        endpoint: hit.endpoint || existing.endpoint,
+        note: `${existing.note ?? ''} ${hit.note ?? ''}`.trim(),
+      });
     }
   }
 
@@ -3947,7 +4346,7 @@ async function startServer(): Promise<void> {
         'Clima',
         'Scanner LAN',
         `Varredura de ar-condicionados em ${subnet}.0/24 concluída: ${found.length} dispositivo(s)`,
-        `${durationMs} ms · Tuya 6668, Midea 6444, Samsung 2878, Gree UDP 7000, Broadlink UDP 80`,
+        `${durationMs} ms · Tuya UDP 6666/6667 + TCP 6668, Midea 6444/6445, Samsung 2878/8888, Gree UDP 7000, Broadlink UDP 80, SSDP`,
       );
       broadcastStateUpdate(log);
 
