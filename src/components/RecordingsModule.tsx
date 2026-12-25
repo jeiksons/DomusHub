@@ -370,6 +370,10 @@ export function RecordingsModule({
   useEffect(() => {
     setMediaError(null);
     setLoadElapsedSec(0);
+    if (videoRef.current) {
+      videoRef.current.defaultMuted = true;
+      videoRef.current.muted = true;
+    }
     if (!selectedItem) {
       setMediaStatus('idle');
       return;
@@ -1656,6 +1660,7 @@ export function RecordingsModule({
                         ref={videoRef}
                         src={onGetStreamUrl(selectedItem.cameraId, selectedItem.relativePath)}
                         controls
+                        muted
                         preload="auto"
                         onLoadStart={() => {
                           if (selectedItem.sizeBytes === 0) return;
