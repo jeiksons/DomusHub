@@ -57,6 +57,9 @@ export default function App() {
     deleteClimateDevice,
     getClimateSuggestedSubnet,
     scanClimateOnLan,
+    getSmartThingsStatus,
+    fetchSmartThingsDevices,
+    syncSmartThingsDevices,
     sendLightingCommand,
     addLightingDevice,
     deleteLightingDevice,
@@ -270,6 +273,9 @@ export default function App() {
                   onDeleteDevice={deleteClimateDevice}
                   onGetSuggestedSubnet={getClimateSuggestedSubnet}
                   onScanNetwork={scanClimateOnLan}
+                  onGetSmartThingsStatus={getSmartThingsStatus}
+                  onFetchSmartThingsDevices={fetchSmartThingsDevices}
+                  onSyncSmartThingsDevices={syncSmartThingsDevices}
                 />
               )}
 

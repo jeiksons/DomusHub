@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import {execFile, spawn, type ChildProcess} from 'child_process';
 import crypto from 'crypto';
 import dgram from 'dgram';
@@ -4126,6 +4127,211 @@ function broadcastStateUpdate(logEntry?: HubLogEntry): void {
   broadcastEvent('state:updated', {state: sanitizeStateForClient(hubState), log: logEntry ?? null});
 }
 
+const SMARTTHINGS_API_BASE = 'https://api.smartthings.com/v1';
+
+function getSmartThingsToken(): string {
+  return (process.env.SMARTTHINGS_TOKEN || '').trim();
+}
+
+function extractSmartThingsDeviceId(endpoint: string): string | null {
+  const raw = String(endpoint || '').trim();
+  const match = raw.match(
+    /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i,
+  );
+  return match ? match[1] : null;
+}
+
+async function smartThingsFetch<T = unknown>(
+  apiPath: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const token = getSmartThingsToken();
+  if (!token) {
+    throw new Error(
+      'SMARTTHINGS_TOKEN não configurado no servidor (.env). Adicione seu token pessoal do SmartThings e reinicie o DomusHub.',
+    );
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
+  try {
+    const res = await fetch(`${SMARTTHINGS_API_BASE}${apiPath}`, {
+      ...options,
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+        ...(options.headers || {}),
+      },
+    });
+    const text = await res.text().catch(() => '');
+    let parsed: unknown = null;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = null;
+      }
+    }
+    if (!res.ok) {
+      if (res.status === 401) {
+        throw new Error(
+          'Token SmartThings inválido ou expirado (HTTP 401). Gere um novo token em account.smartthings.com/tokens e atualize o .env.',
+        );
+      }
+      if (res.status === 403) {
+        throw new Error(
+          'Token SmartThings sem permissão (HTTP 403). Ative os escopos r:devices:*, x:devices:* e r:locations:*.',
+        );
+      }
+      const msg =
+        parsed && typeof parsed === 'object' && 'error' in parsed
+          ? JSON.stringify((parsed as {error: unknown}).error)
+          : text.slice(0, 180);
+      throw new Error(`SmartThings HTTP ${res.status}${msg ? `: ${msg}` : ''}`);
+    }
+    return parsed as T;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error('Tempo esgotado ao comunicar com a API do SmartThings.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+interface SmartThingsMappedStatus {
+  power?: boolean;
+  targetTemp?: number;
+  ambientTemp?: number;
+  humidity?: number;
+  mode?: ClimateDevice['mode'];
+  fanSpeed?: ClimateDevice['fanSpeed'];
+  swing?: boolean;
+}
+
+function mapSmartThingsStatusToClimate(raw: unknown): SmartThingsMappedStatus {
+  const result: SmartThingsMappedStatus = {};
+  if (!raw || typeof raw !== 'object') return result;
+  const main = (raw as {components?: {main?: Record<string, Record<string, {value?: unknown}>>}})
+    .components?.main;
+  if (!main) return result;
+
+  const sw = main.switch?.switch?.value;
+  if (sw === 'on' || sw === 'off') result.power = sw === 'on';
+
+  const setpoint = main.thermostatCoolingSetpoint?.coolingSetpoint?.value;
+  if (typeof setpoint === 'number' && Number.isFinite(setpoint)) {
+    result.targetTemp = Math.min(30, Math.max(16, Math.round(setpoint)));
+  }
+
+  const temp = main.temperatureMeasurement?.temperature?.value;
+  if (typeof temp === 'number' && Number.isFinite(temp)) {
+    result.ambientTemp = Number(temp.toFixed(1));
+  }
+
+  const hum = main.relativeHumidityMeasurement?.humidity?.value;
+  if (typeof hum === 'number' && Number.isFinite(hum)) {
+    result.humidity = Math.round(hum);
+  }
+
+  const mode = main.airConditionerMode?.airConditionerMode?.value;
+  if (typeof mode === 'string') {
+    if (mode === 'cool') result.mode = 'cool';
+    else if (mode === 'dry') result.mode = 'dry';
+    else if (mode === 'auto') result.mode = 'auto';
+    else if (mode === 'fanOnly' || mode === 'wind' || mode === 'fan') result.mode = 'fan';
+  }
+
+  const fan = main.airConditionerFanMode?.fanMode?.value;
+  if (typeof fan === 'string') {
+    if (fan === 'low') result.fanSpeed = 'low';
+    else if (fan === 'medium' || fan === 'auto') result.fanSpeed = 'medium';
+    else if (fan === 'high') result.fanSpeed = 'high';
+    else if (fan === 'turbo') result.fanSpeed = 'turbo';
+  }
+
+  const osc = main.fanOscillationMode?.fanOscillationMode?.value;
+  if (typeof osc === 'string') {
+    result.swing = osc !== 'fixed' && osc !== 'off';
+  }
+
+  return result;
+}
+
+async function fetchSmartThingsDeviceStatus(deviceId: string): Promise<SmartThingsMappedStatus | null> {
+  try {
+    const raw = await smartThingsFetch<unknown>(`/devices/${deviceId}/status`);
+    return mapSmartThingsStatusToClimate(raw);
+  } catch {
+    return null;
+  }
+}
+
+async function sendSmartThingsClimateCommands(
+  deviceId: string,
+  body: Record<string, unknown>,
+): Promise<string[]> {
+  const commands: Array<{
+    component: string;
+    capability: string;
+    command: string;
+    arguments?: unknown[];
+  }> = [];
+
+  if (typeof body.power === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'switch',
+      command: body.power ? 'on' : 'off',
+    });
+  }
+  if (typeof body.targetTemp === 'number') {
+    const temp = Math.min(30, Math.max(16, Math.round(body.targetTemp)));
+    commands.push({
+      component: 'main',
+      capability: 'thermostatCoolingSetpoint',
+      command: 'setCoolingSetpoint',
+      arguments: [temp],
+    });
+  }
+  if (typeof body.mode === 'string' && ['cool', 'fan', 'dry', 'auto'].includes(body.mode)) {
+    const stMode = body.mode === 'fan' ? 'fanOnly' : body.mode;
+    commands.push({
+      component: 'main',
+      capability: 'airConditionerMode',
+      command: 'setAirConditionerMode',
+      arguments: [stMode],
+    });
+  }
+  if (
+    typeof body.fanSpeed === 'string' &&
+    ['low', 'medium', 'high', 'turbo'].includes(body.fanSpeed)
+  ) {
+    commands.push({
+      component: 'main',
+      capability: 'airConditionerFanMode',
+      command: 'setFanMode',
+      arguments: [body.fanSpeed],
+    });
+  }
+  if (typeof body.swing === 'boolean') {
+    commands.push({
+      component: 'main',
+      capability: 'fanOscillationMode',
+      command: 'setFanOscillationMode',
+      arguments: [body.swing ? 'vertical' : 'fixed'],
+    });
+  }
+
+  if (commands.length === 0) return [];
+  await smartThingsFetch(`/devices/${deviceId}/commands`, {
+    method: 'POST',
+    body: JSON.stringify({commands}),
+  });
+  return commands.map((c) => `${c.command}${c.arguments ? `(${c.arguments.join(',')})` : ''}`);
+}
+
 function applyClimateCommand(id: string, body: Record<string, unknown>): ClimateDevice | null {
   const device = hubState.climate.find((d) => d.id === id);
   if (!device) return null;
@@ -4363,16 +4569,154 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.post('/api/climate/:id/command', (req, res) => {
-    const updated = applyClimateCommand(req.params.id, req.body ?? {});
-    if (!updated) {
+  app.get('/api/climate/smartthings/status', (_req, res) => {
+    res.json({configured: Boolean(getSmartThingsToken())});
+  });
+
+  app.get('/api/climate/smartthings/devices', async (_req, res) => {
+    if (!getSmartThingsToken()) {
+      res.status(412).json({
+        configured: false,
+        error:
+          'SMARTTHINGS_TOKEN não está configurado no servidor (.env). Adicione seu token pessoal do SmartThings e reinicie o DomusHub.',
+      });
+      return;
+    }
+
+    try {
+      const list = await smartThingsFetch<{
+        items?: Array<{
+          deviceId: string;
+          name?: string;
+          label?: string;
+          roomId?: string;
+          manufacturerName?: string;
+          ocf?: {modelNumber?: string};
+          components?: Array<{
+            id: string;
+            capabilities?: Array<{id: string}>;
+            categories?: Array<{name?: string}>;
+          }>;
+        }>;
+      }>('/devices');
+
+      const items = Array.isArray(list?.items) ? list.items : [];
+      const existingEndpoints = hubState.climate.map((d) => d.endpoint || '');
+
+      const mapped = await Promise.all(
+        items
+          .filter((item) => {
+            const main = item.components?.find((c) => c.id === 'main') ?? item.components?.[0];
+            const caps = new Set((main?.capabilities || []).map((c) => c.id));
+            const cats = new Set((main?.categories || []).map((c) => c.name || ''));
+            return (
+              cats.has('AirConditioner') ||
+              caps.has('airConditionerMode') ||
+              caps.has('thermostatCoolingSetpoint') ||
+              caps.has('custom.airConditionerOptionalMode')
+            );
+          })
+          .map(async (item) => {
+            const main = item.components?.find((c) => c.id === 'main') ?? item.components?.[0];
+            const cats = new Set((main?.categories || []).map((c) => c.name || ''));
+            const status = await fetchSmartThingsDeviceStatus(item.deviceId);
+            const displayLabel = item.label || item.name || 'Ar-Condicionado Samsung';
+            return {
+              deviceId: item.deviceId,
+              name: item.name || displayLabel,
+              label: displayLabel,
+              manufacturerName: item.manufacturerName,
+              model: item.ocf?.modelNumber,
+              endpoint: `st://device/${item.deviceId}`,
+              alreadyAdded: existingEndpoints.some((ep) => ep.includes(item.deviceId)),
+              isAirConditioner: cats.has('AirConditioner') || true,
+              status: status ?? undefined,
+            };
+          }),
+      );
+
+      res.json({
+        configured: true,
+        devices: mapped,
+        fetchedAt: nowIso(),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao consultar SmartThings API.';
+      res.status(502).json({configured: true, error: msg});
+    }
+  });
+
+  app.post('/api/climate/smartthings/sync', async (_req, res) => {
+    if (!getSmartThingsToken()) {
+      res.status(412).json({
+        error: 'SMARTTHINGS_TOKEN não configurado no servidor (.env).',
+      });
+      return;
+    }
+
+    const targets = hubState.climate.filter(
+      (d) => d.protocol === 'SmartThings API' && Boolean(extractSmartThingsDeviceId(d.endpoint)),
+    );
+    let updatedCount = 0;
+    for (const dev of targets) {
+      const deviceId = extractSmartThingsDeviceId(dev.endpoint);
+      if (!deviceId) continue;
+      const status = await fetchSmartThingsDeviceStatus(deviceId);
+      if (!status) continue;
+      if (typeof status.power === 'boolean') dev.power = status.power;
+      if (typeof status.targetTemp === 'number') dev.targetTemp = status.targetTemp;
+      if (typeof status.ambientTemp === 'number') dev.ambientTemp = status.ambientTemp;
+      if (typeof status.humidity === 'number') dev.humidity = status.humidity;
+      if (status.mode) dev.mode = status.mode;
+      if (status.fanSpeed) dev.fanSpeed = status.fanSpeed;
+      if (typeof status.swing === 'boolean') dev.swing = status.swing;
+      dev.online = true;
+      dev.updatedAt = nowIso();
+      updatedCount++;
+    }
+
+    if (updatedCount > 0) {
+      const log = appendLog(
+        'Clima',
+        'SmartThings API',
+        `Status sincronizado para ${updatedCount} ar-condicionado(s) Samsung`,
+        `${updatedCount}/${targets.length} unidade(s)`,
+      );
+      broadcastStateUpdate(log);
+    }
+
+    res.json({synced: updatedCount, total: targets.length, syncedAt: nowIso()});
+  });
+
+  app.post('/api/climate/:id/command', async (req, res) => {
+    const existing = hubState.climate.find((d) => d.id === req.params.id);
+    if (!existing) {
       res.status(404).json({error: 'Dispositivo de clima não encontrado'});
       return;
     }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const stDeviceId =
+      existing.protocol === 'SmartThings API'
+        ? extractSmartThingsDeviceId(existing.endpoint)
+        : null;
+
+    if (stDeviceId && getSmartThingsToken()) {
+      try {
+        await sendSmartThingsClimateCommands(stDeviceId, body);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Erro ao enviar comando ao SmartThings.';
+        appendLog('Clima', 'SmartThings API', `Falha em ${existing.name}: ${msg}`, existing.endpoint);
+        res.status(502).json({error: msg});
+        return;
+      }
+    }
+
+    const updated = applyClimateCommand(req.params.id, body);
     res.json(updated);
   });
 
-  app.post('/api/climate', (req, res) => {
+  app.post('/api/climate', async (req, res) => {
     const body = req.body ?? {};
     const name = String(body.name || '').trim();
     const room = String(body.room || 'Sala de Estar').trim();
@@ -4386,6 +4730,14 @@ async function startServer(): Promise<void> {
       return;
     }
 
+    let initialStatus: SmartThingsMappedStatus | null = null;
+    if (protocol === 'SmartThings API' && getSmartThingsToken()) {
+      const deviceId = extractSmartThingsDeviceId(endpoint);
+      if (deviceId) {
+        initialStatus = await fetchSmartThingsDeviceStatus(deviceId);
+      }
+    }
+
     const device: ClimateDevice = {
       id: createId('ac'),
       name,
@@ -4393,14 +4745,14 @@ async function startServer(): Promise<void> {
       protocol,
       endpoint,
       online: true,
-      power: false,
-      targetTemp: 22,
-      ambientTemp: 25.0,
-      humidity: 52,
-      mode: 'cool',
-      fanSpeed: 'medium',
-      swing: false,
-      lastCommand: 'Unidade registrada',
+      power: initialStatus?.power ?? false,
+      targetTemp: initialStatus?.targetTemp ?? 22,
+      ambientTemp: initialStatus?.ambientTemp ?? 25.0,
+      humidity: initialStatus?.humidity ?? 52,
+      mode: initialStatus?.mode ?? 'cool',
+      fanSpeed: initialStatus?.fanSpeed ?? 'medium',
+      swing: initialStatus?.swing ?? false,
+      lastCommand: initialStatus ? 'Sincronizado com SmartThings' : 'Unidade registrada',
       updatedAt: nowIso(),
     };
 

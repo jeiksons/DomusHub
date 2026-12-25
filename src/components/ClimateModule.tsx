@@ -1,5 +1,6 @@
 import {
   Check,
+  Cloud,
   Droplets,
   Fan,
   Loader2,
@@ -8,6 +9,7 @@ import {
   Power,
   Radar,
   Radio,
+  RefreshCw,
   Snowflake,
   Trash2,
   Wind,
@@ -21,6 +23,9 @@ import type {
   ClimateScanResponse,
   ClimateScanResult,
   FanSpeed,
+  SmartThingsDevicesResponse,
+  SmartThingsDiscoveredDevice,
+  SmartThingsStatusResponse,
 } from '../types/hub';
 
 interface ClimateModuleProps {
@@ -39,6 +44,9 @@ interface ClimateModuleProps {
   onDeleteDevice: (id: string) => void;
   onGetSuggestedSubnet?: () => Promise<string>;
   onScanNetwork?: (subnet?: string) => Promise<ClimateScanResponse>;
+  onGetSmartThingsStatus?: () => Promise<SmartThingsStatusResponse>;
+  onFetchSmartThingsDevices?: () => Promise<SmartThingsDevicesResponse>;
+  onSyncSmartThingsDevices?: () => Promise<{synced: number; total: number}>;
 }
 
 const MODE_OPTIONS: Array<{value: ClimateMode; label: string; icon: typeof Snowflake}> = [
@@ -72,6 +80,9 @@ export function ClimateModule({
   onDeleteDevice,
   onGetSuggestedSubnet,
   onScanNetwork,
+  onGetSmartThingsStatus,
+  onFetchSmartThingsDevices,
+  onSyncSmartThingsDevices,
 }: ClimateModuleProps) {
   const [name, setName] = useState('');
   const [room, setRoom] = useState('Quarto Hóspedes');
@@ -84,6 +95,15 @@ export function ClimateModule({
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
   const [scanResult, setScanResult] = useState<ClimateScanResponse | null>(null);
+
+  // Samsung SmartThings API state
+  const [showSmartThings, setShowSmartThings] = useState(false);
+  const [stConfigured, setStConfigured] = useState<boolean | null>(null);
+  const [stLoading, setStLoading] = useState(false);
+  const [stSyncing, setStSyncing] = useState(false);
+  const [stError, setStError] = useState<string | null>(null);
+  const [stSyncMessage, setStSyncMessage] = useState<string | null>(null);
+  const [stDevices, setStDevices] = useState<SmartThingsDiscoveredDevice[]>([]);
 
   useEffect(() => {
     if (!showScanner || !onGetSuggestedSubnet) return;
@@ -125,6 +145,55 @@ export function ClimateModule({
     onOpenAddModal();
   };
 
+  const loadSmartThingsDevices = async () => {
+    if (!onGetSmartThingsStatus || !onFetchSmartThingsDevices) return;
+    setStLoading(true);
+    setStError(null);
+    setStSyncMessage(null);
+    try {
+      const status = await onGetSmartThingsStatus();
+      setStConfigured(status.configured);
+      if (!status.configured) {
+        setStDevices([]);
+        return;
+      }
+      const res = await onFetchSmartThingsDevices();
+      setStDevices(res.devices);
+    } catch (err) {
+      setStError(err instanceof Error ? err.message : 'Erro ao consultar SmartThings.');
+    } finally {
+      setStLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!showSmartThings) return;
+    void loadSmartThingsDevices();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showSmartThings]);
+
+  const handleSyncSmartThings = async () => {
+    if (!onSyncSmartThingsDevices || stSyncing) return;
+    setStSyncing(true);
+    setStError(null);
+    setStSyncMessage(null);
+    try {
+      const res = await onSyncSmartThingsDevices();
+      setStSyncMessage(`${res.synced} de ${res.total} unidade(s) Samsung sincronizada(s).`);
+    } catch (err) {
+      setStError(err instanceof Error ? err.message : 'Erro ao sincronizar status Samsung.');
+    } finally {
+      setStSyncing(false);
+    }
+  };
+
+  const handleUseSmartThingsDevice = (hit: SmartThingsDiscoveredDevice) => {
+    setName(hit.label || hit.name || 'Ar-Condicionado Samsung');
+    setProtocol('SmartThings API');
+    setEndpoint(hit.endpoint);
+    onOpenAddModal();
+  };
+
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
@@ -150,10 +219,36 @@ export function ClimateModule({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          {onFetchSmartThingsDevices && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowSmartThings((prev) => {
+                  const next = !prev;
+                  if (next) setShowScanner(false);
+                  return next;
+                });
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                showSmartThings
+                  ? 'border-indigo-600 bg-indigo-600 text-white hover:bg-indigo-700'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Cloud className="h-3.5 w-3.5" />
+              Samsung / SmartThings
+            </button>
+          )}
           {onScanNetwork && (
             <button
               type="button"
-              onClick={() => setShowScanner((prev) => !prev)}
+              onClick={() => {
+                setShowScanner((prev) => {
+                  const next = !prev;
+                  if (next) setShowSmartThings(false);
+                  return next;
+                });
+              }}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                 showScanner
                   ? 'border-sky-600 bg-sky-600 text-white hover:bg-sky-700'
@@ -169,6 +264,202 @@ export function ClimateModule({
           </div>
         </div>
       </div>
+
+      {/* Integração Samsung / SmartThings API */}
+      {showSmartThings && onFetchSmartThingsDevices && (
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-col gap-3 border-b border-slate-200 px-5 py-4 sm:flex-row sm:items-center sm:justify-between dark:border-slate-800">
+            <div className="flex items-center gap-2.5">
+              <Cloud className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <div>
+                <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Ar-Condicionado Samsung (SmartThings API)
+                </h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Os modelos Samsung WindFree e Digital Inverter recentes são controlados via nuvem
+                  oficial SmartThings (não abrem porta local).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {stConfigured && onSyncSmartThingsDevices && (
+                <button
+                  type="button"
+                  disabled={stSyncing}
+                  onClick={handleSyncSmartThings}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${stSyncing ? 'animate-spin' : ''}`} />
+                  Sincronizar status
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={stLoading}
+                onClick={loadSmartThingsDevices}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+              >
+                {stLoading ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Buscando...
+                  </>
+                ) : (
+                  <>
+                    <Cloud className="h-3.5 w-3.5" />
+                    Buscar na conta
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSmartThings(false)}
+                aria-label="Fechar painel Samsung SmartThings"
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className="p-5 space-y-3">
+            {stError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/35 dark:text-red-300">
+                {stError}
+              </div>
+            )}
+
+            {stSyncMessage && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-300">
+                {stSyncMessage}
+              </div>
+            )}
+
+            {stLoading && (
+              <div className="flex items-center justify-center gap-2 py-6 text-xs text-slate-600 dark:text-slate-300">
+                <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
+                Consultando seus ar-condicionados no SmartThings...
+              </div>
+            )}
+
+            {!stLoading && stConfigured === false && (
+              <div className="space-y-2.5 rounded-lg border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200">
+                <p className="font-semibold">
+                  Configure seu token SmartThings no servidor (apenas uma vez)
+                </p>
+                <ol className="list-decimal space-y-1.5 pl-4 text-[11px] leading-relaxed">
+                  <li>
+                    Acesse <span className="font-mono font-semibold">account.smartthings.com/tokens</span>,
+                    faça login com sua conta Samsung e gere um <strong>Personal Access Token</strong>{' '}
+                    marcando as permissões de dispositivos (<span className="font-mono">r:devices:*</span>,{' '}
+                    <span className="font-mono">x:devices:*</span> e{' '}
+                    <span className="font-mono">r:locations:*</span>).
+                  </li>
+                  <li>
+                    No servidor Ubuntu, adicione no arquivo{' '}
+                    <span className="font-mono font-semibold">~/domushub-app/.env</span>:
+                    <div className="mt-1 rounded bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100">
+                      SMARTTHINGS_TOKEN=seu_token_aqui
+                    </div>
+                  </li>
+                  <li>
+                    Reinicie o serviço:{' '}
+                    <span className="font-mono">sudo systemctl restart domushub-app</span> e clique
+                    em <strong>Buscar na conta</strong>.
+                  </li>
+                </ol>
+                <p className="pt-1 text-[11px] text-amber-800 dark:text-amber-300">
+                  Prefere cadastrar manualmente agora?{' '}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProtocol('SmartThings API');
+                      setEndpoint('st://device/');
+                      setName('Ar-Condicionado Samsung');
+                      onOpenAddModal();
+                    }}
+                    className="font-semibold underline"
+                  >
+                    Abrir cadastro Samsung manual
+                  </button>
+                </p>
+              </div>
+            )}
+
+            {!stLoading && stConfigured === true && stDevices.length === 0 && !stError && (
+              <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50/70 p-4 text-xs text-slate-600 dark:border-slate-800 dark:bg-slate-950/40 dark:text-slate-400">
+                Nenhum ar-condicionado foi retornado pela sua conta SmartThings. Confira se o
+                aparelho aparece normalmente no aplicativo SmartThings do celular e se o token tem
+                permissão <span className="font-mono">r:devices:*</span>.
+              </div>
+            )}
+
+            {!stLoading && stDevices.length > 0 && (
+              <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                {stDevices.map((hit) => {
+                  const alreadyRegistered =
+                    hit.alreadyAdded || devices.some((d) => (d.endpoint || '').includes(hit.deviceId));
+                  return (
+                    <div
+                      key={hit.deviceId}
+                      className="flex flex-col gap-3 p-3.5 sm:flex-row sm:items-center sm:justify-between"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {hit.label}
+                          </span>
+                          <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-medium text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
+                            Samsung SmartThings
+                          </span>
+                          {hit.model && (
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                              {hit.model}
+                            </span>
+                          )}
+                        </div>
+                        <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          ID: {hit.deviceId}
+                          {hit.status
+                            ? ` · ${hit.status.power ? 'Ligado' : 'Desligado'}${
+                                hit.status.targetTemp ? ` · Alvo ${hit.status.targetTemp}°C` : ''
+                              }${
+                                hit.status.ambientTemp !== undefined
+                                  ? ` · Ambiente ${hit.status.ambientTemp}°C`
+                                  : ''
+                              }${
+                                hit.status.humidity !== undefined ? ` · ${hit.status.humidity}% UR` : ''
+                              }`
+                            : ''}
+                        </p>
+                      </div>
+
+                      <div className="shrink-0">
+                        {alreadyRegistered ? (
+                          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-700 dark:border-emerald-800/70 dark:bg-emerald-950/40 dark:text-emerald-300">
+                            <Check className="h-3.5 w-3.5" />
+                            Já cadastrado
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleUseSmartThingsDevice(hit)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+                          >
+                            <Plus className="h-3.5 w-3.5" />
+                            Adicionar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Scanner de Ar-Condicionados na Rede Local */}
       {showScanner && onScanNetwork && (
@@ -290,13 +581,28 @@ export function ClimateModule({
                         clientes Wi-Fi / AP Isolation).
                       </li>
                     </ul>
-                    <button
-                      type="button"
-                      onClick={onOpenAddModal}
-                      className="font-semibold text-slate-900 underline dark:text-slate-100"
-                    >
-                      Adicionar manualmente
-                    </button>
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      {onFetchSmartThingsDevices && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowScanner(false);
+                            setShowSmartThings(true);
+                          }}
+                          className="inline-flex items-center gap-1 font-semibold text-indigo-700 underline dark:text-indigo-400"
+                        >
+                          <Cloud className="h-3.5 w-3.5" />
+                          Conectar Samsung / SmartThings
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={onOpenAddModal}
+                        className="font-semibold text-slate-900 underline dark:text-slate-100"
+                      >
+                        Adicionar manualmente
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="divide-y divide-slate-100 rounded-lg border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
@@ -584,18 +890,37 @@ export function ClimateModule({
               </button>
             </div>
 
-            {onScanNetwork && (
-              <button
-                type="button"
-                onClick={() => {
-                  onCloseAddModal();
-                  setShowScanner(true);
-                }}
-                className="mt-3 inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
-              >
-                <Radar className="h-3.5 w-3.5" />
-                Procurar automaticamente na rede local
-              </button>
+            {(onFetchSmartThingsDevices || onScanNetwork) && (
+              <div className="mt-3 flex flex-wrap items-center gap-4">
+                {onFetchSmartThingsDevices && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCloseAddModal();
+                      setShowScanner(false);
+                      setShowSmartThings(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-700 hover:underline dark:text-indigo-400"
+                  >
+                    <Cloud className="h-3.5 w-3.5" />
+                    Buscar Samsung (SmartThings)
+                  </button>
+                )}
+                {onScanNetwork && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCloseAddModal();
+                      setShowSmartThings(false);
+                      setShowScanner(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700 hover:underline dark:text-sky-400"
+                  >
+                    <Radar className="h-3.5 w-3.5" />
+                    Procurar na rede local
+                  </button>
+                )}
+              </div>
             )}
 
             <form onSubmit={handleCreate} className="mt-4 space-y-4">

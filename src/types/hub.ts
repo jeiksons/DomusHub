@@ -40,6 +40,38 @@ export interface ClimateScanResponse {
   found: ClimateScanResult[];
 }
 
+export interface SmartThingsStatusResponse {
+  configured: boolean;
+}
+
+export interface SmartThingsDiscoveredDevice {
+  deviceId: string;
+  name: string;
+  label: string;
+  room?: string;
+  manufacturerName?: string;
+  model?: string;
+  endpoint: string;
+  alreadyAdded: boolean;
+  isAirConditioner: boolean;
+  status?: {
+    online?: boolean;
+    power?: boolean;
+    targetTemp?: number;
+    ambientTemp?: number;
+    humidity?: number;
+    mode?: ClimateMode;
+    fanSpeed?: FanSpeed;
+    swing?: boolean;
+  };
+}
+
+export interface SmartThingsDevicesResponse {
+  configured: boolean;
+  devices: SmartThingsDiscoveredDevice[];
+  fetchedAt: string;
+}
+
 export type LightingProtocol = 'Tuya LAN' | 'MQTT' | 'Tasmota' | 'ESP32';
 export type LightingKind = 'light' | 'outlet';
 
