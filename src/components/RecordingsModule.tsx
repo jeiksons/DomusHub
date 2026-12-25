@@ -1036,7 +1036,7 @@ export function RecordingsModule({
           </div>
         </div>
 
-        <div className="p-4">
+        <div className={filterTab === 'calendar' ? 'p-3' : 'p-4'}>
           {filterTab === 'calendar' ? (
             <RecordingsCalendar
               selectedDate={dateFilter}

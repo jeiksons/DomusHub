@@ -115,41 +115,138 @@ export function RecordingsCalendar({
     return {cells: list, daysWithRecordings: withRec, daysWithMotion: withMot};
   }, [daySummary, motionCountsByDate, viewMonthIdx, viewYear]);
 
+  const selectedSummary = selectedDate !== 'all' ? daySummary[selectedDate] : undefined;
+  const selectedMotionCount = selectedDate !== 'all' ? motionCountsByDate[selectedDate] ?? 0 : 0;
+
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+    <div className="flex flex-col gap-3 md:flex-row md:items-start md:gap-5">
+      {/* Grade compacta */}
+      <div className="w-full md:w-[288px] shrink-0 space-y-1.5">
+        <div className="flex items-center justify-between gap-1">
           <button
             type="button"
             onClick={handlePrevMonth}
             aria-label="Mês anterior"
-            className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
-            <ChevronLeft className="h-4 w-4" />
+            <ChevronLeft className="h-3.5 w-3.5" />
           </button>
-          <span className="min-w-[148px] text-center font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <span className="font-display text-xs font-semibold text-slate-900 dark:text-slate-100">
             {MONTH_NAMES[viewMonthIdx]} {viewYear}
           </span>
           <button
             type="button"
             onClick={handleNextMonth}
             aria-label="Próximo mês"
-            className="rounded-lg border border-slate-200 p-1.5 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            className="rounded-md border border-slate-200 p-1 text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
           >
-            <ChevronRight className="h-4 w-4" />
+            <ChevronRight className="h-3.5 w-3.5" />
           </button>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
-            <CalendarDays className="h-3.5 w-3.5" />
-            {daysWithRecordings} dia(s) c/ gravação
-            {daysWithMotion > 0 && (
-              <span className="text-amber-600 dark:text-amber-400 font-medium">
-                · {daysWithMotion} c/ movimento
-              </span>
-            )}
-          </span>
+        {/* Cabeçalho dos dias da semana */}
+        <div className="grid grid-cols-7 gap-1 text-center text-[10px] font-medium text-slate-500 dark:text-slate-400">
+          {WEEKDAYS.map((wd) => (
+            <div key={wd} className="py-0.5">
+              {wd.slice(0, 1)}
+              <span className="hidden sm:inline">{wd.slice(1)}</span>
+            </div>
+          ))}
+        </div>
+
+        {/* Grade mensal compacta */}
+        <div className="grid grid-cols-7 gap-1">
+          {cells.map((cell, idx) => {
+            if (!cell) {
+              return <div key={`empty-${idx}`} className="h-8" />;
+            }
+
+            const {day, dateKey} = cell;
+            const summary = daySummary[dateKey];
+            const videoCount = summary?.videoCount ?? 0;
+            const imageCount = summary?.imageCount ?? 0;
+            const totalFiles = videoCount + imageCount;
+            const motionCount = motionCountsByDate[dateKey] ?? 0;
+            const hasVideo = videoCount > 0;
+            const hasOnlyImages = !hasVideo && imageCount > 0;
+            const hasMotion = motionCount > 0;
+            const isSelected = selectedDate === dateKey;
+            const isToday = dateKey === todayKey;
+
+            let cellCls =
+              'border-transparent bg-slate-50/70 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:bg-slate-900/40 dark:text-slate-600 dark:hover:bg-slate-800/70 dark:hover:text-slate-300';
+            if (isSelected) {
+              cellCls =
+                'border-slate-900 bg-slate-900 text-white shadow-sm ring-1 ring-sky-400/60 dark:border-sky-400 dark:bg-sky-500 dark:text-white';
+            } else if (hasVideo) {
+              cellCls = hasMotion
+                ? 'border-sky-300 bg-sky-100/90 text-sky-950 hover:bg-sky-200/80 dark:border-sky-700 dark:bg-sky-950/65 dark:text-sky-100 dark:hover:bg-sky-900/70'
+                : 'border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100 dark:border-sky-800/80 dark:bg-sky-950/40 dark:text-sky-200 dark:hover:bg-sky-950/70';
+            } else if (hasOnlyImages) {
+              cellCls =
+                'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800/80 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70';
+            } else if (hasMotion) {
+              cellCls =
+                'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70';
+            }
+
+            const titleParts = [`${day}/${String(viewMonthIdx + 1).padStart(2, '0')}/${viewYear}`];
+            if (videoCount > 0) titleParts.push(`${videoCount} vídeo(s)`);
+            if (imageCount > 0) titleParts.push(`${imageCount} snapshot(s)`);
+            if (motionCount > 0) titleParts.push(`${motionCount} movimento(s)`);
+            if (summary && summary.totalBytes > 0) {
+              titleParts.push(formatCompactBytes(summary.totalBytes));
+            }
+            if (totalFiles === 0 && motionCount === 0) titleParts.push('Sem gravações');
+
+            return (
+              <button
+                key={dateKey}
+                type="button"
+                onClick={() => onSelectDate(dateKey)}
+                title={titleParts.join(' · ')}
+                className={`relative flex h-8 flex-col items-center justify-center gap-0.5 rounded-md border px-0.5 transition-colors ${cellCls} ${
+                  isToday && !isSelected ? 'ring-1 ring-slate-400 dark:ring-slate-500' : ''
+                }`}
+              >
+                <span className="font-mono text-[11px] font-semibold leading-none tabular-nums">
+                  {day}
+                </span>
+
+                {(hasVideo || hasOnlyImages || hasMotion) && (
+                  <div className="flex items-center justify-center gap-0.5">
+                    {hasVideo && (
+                      <span
+                        className={`h-1 w-1 rounded-full ${
+                          isSelected ? 'bg-sky-300 dark:bg-white' : 'bg-sky-500'
+                        }`}
+                      />
+                    )}
+                    {hasOnlyImages && (
+                      <span
+                        className={`h-1 w-1 rounded-full ${
+                          isSelected ? 'bg-emerald-300 dark:bg-white' : 'bg-emerald-500'
+                        }`}
+                      />
+                    )}
+                    {hasMotion && (
+                      <span
+                        className={`h-1 w-1 rounded-full ${
+                          isSelected ? 'bg-amber-300' : 'bg-amber-500'
+                        }`}
+                      />
+                    )}
+                  </div>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Painel lateral compacto: ações, resumo e legenda */}
+      <div className="flex flex-1 flex-col justify-between gap-2.5 md:pt-1">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={handleJumpToday}
@@ -166,137 +263,56 @@ export function RecordingsCalendar({
               Todos os dias
             </button>
           )}
-        </div>
-      </div>
-
-      {/* Cabeçalho dos dias da semana */}
-      <div className="grid grid-cols-7 gap-1.5 text-center text-[11px] font-medium text-slate-500 dark:text-slate-400">
-        {WEEKDAYS.map((wd) => (
-          <div key={wd} className="py-1">
-            {wd}
-          </div>
-        ))}
-      </div>
-
-      {/* Grade mensal */}
-      <div className="grid grid-cols-7 gap-1.5">
-        {cells.map((cell, idx) => {
-          if (!cell) {
-            return <div key={`empty-${idx}`} className="h-12 sm:h-14" />;
-          }
-
-          const {day, dateKey} = cell;
-          const summary = daySummary[dateKey];
-          const videoCount = summary?.videoCount ?? 0;
-          const imageCount = summary?.imageCount ?? 0;
-          const totalFiles = videoCount + imageCount;
-          const motionCount = motionCountsByDate[dateKey] ?? 0;
-          const hasVideo = videoCount > 0;
-          const hasOnlyImages = !hasVideo && imageCount > 0;
-          const hasMotion = motionCount > 0;
-          const isSelected = selectedDate === dateKey;
-          const isToday = dateKey === todayKey;
-
-          let cellCls =
-            'border-transparent bg-slate-50/70 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:bg-slate-900/40 dark:text-slate-600 dark:hover:bg-slate-800/70 dark:hover:text-slate-300';
-          if (isSelected) {
-            cellCls =
-              'border-slate-900 bg-slate-900 text-white shadow-sm ring-2 ring-sky-400/50 dark:border-sky-400 dark:bg-sky-500 dark:text-white';
-          } else if (hasVideo) {
-            cellCls = hasMotion
-              ? 'border-sky-300 bg-sky-100/90 text-sky-950 hover:bg-sky-200/80 dark:border-sky-700 dark:bg-sky-950/65 dark:text-sky-100 dark:hover:bg-sky-900/70'
-              : 'border-sky-200 bg-sky-50 text-sky-900 hover:bg-sky-100 dark:border-sky-800/80 dark:bg-sky-950/40 dark:text-sky-200 dark:hover:bg-sky-950/70';
-          } else if (hasOnlyImages) {
-            cellCls =
-              'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800/80 dark:bg-emerald-950/40 dark:text-emerald-200 dark:hover:bg-emerald-950/70';
-          } else if (hasMotion) {
-            cellCls =
-              'border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100 dark:border-amber-800/80 dark:bg-amber-950/40 dark:text-amber-200 dark:hover:bg-amber-950/70';
-          }
-
-          const titleParts = [`${day}/${String(viewMonthIdx + 1).padStart(2, '0')}/${viewYear}`];
-          if (videoCount > 0) titleParts.push(`${videoCount} vídeo(s)`);
-          if (imageCount > 0) titleParts.push(`${imageCount} snapshot(s)`);
-          if (motionCount > 0) titleParts.push(`${motionCount} movimento(s)`);
-          if (summary && summary.totalBytes > 0) {
-            titleParts.push(formatCompactBytes(summary.totalBytes));
-          }
-          if (totalFiles === 0 && motionCount === 0) titleParts.push('Sem gravações');
-
-          return (
-            <button
-              key={dateKey}
-              type="button"
-              onClick={() => onSelectDate(dateKey)}
-              title={titleParts.join(' · ')}
-              className={`relative flex h-12 sm:h-14 flex-col items-center justify-between rounded-lg border px-1.5 py-1.5 transition-colors ${cellCls} ${
-                isToday && !isSelected ? 'ring-1 ring-slate-400 dark:ring-slate-500' : ''
-              }`}
-            >
-              <span className="font-mono text-xs font-semibold leading-none tabular-nums">
-                {day}
+          <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-slate-500 tabular-nums dark:text-slate-400">
+            <CalendarDays className="h-3.5 w-3.5" />
+            {daysWithRecordings} dia(s) c/ gravação
+            {daysWithMotion > 0 && (
+              <span className="font-medium text-amber-600 dark:text-amber-400">
+                · {daysWithMotion} c/ movimento
               </span>
+            )}
+          </span>
+        </div>
 
-              <div className="flex items-center justify-center gap-1">
-                {hasVideo && (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      isSelected ? 'bg-sky-300 dark:bg-white' : 'bg-sky-500'
-                    }`}
-                  />
-                )}
-                {hasOnlyImages && (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      isSelected ? 'bg-emerald-300 dark:bg-white' : 'bg-emerald-500'
-                    }`}
-                  />
-                )}
-                {hasMotion && (
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      isSelected ? 'bg-amber-300' : 'bg-amber-500'
-                    }`}
-                  />
-                )}
-              </div>
+        {selectedDate !== 'all' && (
+          <div className="rounded-md border border-slate-200/80 bg-slate-50/70 px-3 py-2 text-[11px] text-slate-600 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
+            <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+              {selectedDate.split('-').reverse().join('/')}
+            </span>
+            {' · '}
+            {selectedSummary
+              ? `${selectedSummary.videoCount} vídeo(s), ${selectedSummary.imageCount} snapshot(s)`
+              : 'Sem arquivos salvos'}
+            {selectedMotionCount > 0 ? ` · ${selectedMotionCount} movimento(s)` : ''}
+            {selectedSummary && selectedSummary.totalBytes > 0
+              ? ` · ${formatCompactBytes(selectedSummary.totalBytes)}`
+              : ''}
+          </div>
+        )}
 
-              {(totalFiles > 0 || motionCount > 0) && (
-                <span
-                  className={`hidden sm:block font-mono text-[9px] leading-none tabular-nums ${
-                    isSelected ? 'text-slate-200 dark:text-sky-100' : 'opacity-75'
-                  }`}
-                >
-                  {totalFiles > 0 ? `${totalFiles} arq` : `${motionCount} mov`}
-                </span>
-              )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Legenda */}
-      <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-2.5 text-[11px] text-slate-600 dark:border-slate-800 dark:text-slate-400">
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-sm border border-sky-300 bg-sky-100 dark:border-sky-700 dark:bg-sky-900" />
-          Com vídeo
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2 w-2 rounded-full bg-amber-500" />
-          Com movimento
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-sm border border-emerald-300 bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-900" />
-          Só snapshot
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-sm bg-slate-100 dark:bg-slate-800" />
-          Sem gravação
-        </span>
-        <span className="inline-flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-sm bg-slate-900 dark:bg-sky-500" />
-          Selecionado
-        </span>
+        {/* Legenda */}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] text-slate-600 dark:text-slate-400">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-sky-300 bg-sky-100 dark:border-sky-700 dark:bg-sky-900" />
+            Com vídeo
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2 w-2 rounded-full bg-amber-500" />
+            Com movimento
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm border border-emerald-300 bg-emerald-100 dark:border-emerald-700 dark:bg-emerald-900" />
+            Só snapshot
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-slate-100 dark:bg-slate-800" />
+            Sem gravação
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-sm bg-slate-900 dark:bg-sky-500" />
+            Selecionado
+          </span>
+        </div>
       </div>
     </div>
   );
