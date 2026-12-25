@@ -824,6 +824,7 @@ function listAllRecordings(filters?: {
   totalCount: number;
   totalBytes: number;
   dates: string[];
+  daySummary: Record<string, {videoCount: number; imageCount: number; totalBytes: number}>;
   cameras: Array<{cameraId: string; name: string; room: string; fileCount: number}>;
   items: RecordingItem[];
 } {
@@ -868,6 +869,22 @@ function listAllRecordings(filters?: {
     }
   }
 
+  // Per-day summary respects cameraFilter (and typeFilter) but NOT dateFilter/search,
+  // so every day in the calendar stays accurately highlighted while browsing a specific day.
+  const daySummary: Record<string, {videoCount: number; imageCount: number; totalBytes: number}> = {};
+  for (const item of allItems) {
+    if (filters?.cameraId && filters.cameraId !== 'all' && item.cameraId !== filters.cameraId) {
+      continue;
+    }
+    if (filters?.type === 'video' && !item.isVideo) continue;
+    if (filters?.type === 'image' && !item.isImage) continue;
+    const entry = daySummary[item.dateKey] ?? {videoCount: 0, imageCount: 0, totalBytes: 0};
+    if (item.isVideo) entry.videoCount += 1;
+    else if (item.isImage) entry.imageCount += 1;
+    entry.totalBytes += item.sizeBytes;
+    daySummary[item.dateKey] = entry;
+  }
+
   const searchLower = filters?.search?.trim().toLowerCase() ?? '';
   const filtered = allItems
     .filter((item) => {
@@ -899,6 +916,7 @@ function listAllRecordings(filters?: {
     totalCount: items.length,
     totalBytes,
     dates: Array.from(dateSet).sort((a, b) => b.localeCompare(a)),
+    daySummary,
     cameras: camCounts,
     items,
   };

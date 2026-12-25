@@ -260,11 +260,18 @@ export interface RecordingItem {
   isImage: boolean;
 }
 
+export interface RecordingDaySummary {
+  videoCount: number;
+  imageCount: number;
+  totalBytes: number;
+}
+
 export interface RecordingsListResponse {
   recordingsDir: string;
   totalCount: number;
   totalBytes: number;
   dates: string[];
+  daySummary?: Record<string, RecordingDaySummary>;
   cameras: Array<{cameraId: string; name: string; room: string; fileCount: number}>;
   items: RecordingItem[];
 }

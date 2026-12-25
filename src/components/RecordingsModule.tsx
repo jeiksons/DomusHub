@@ -1,6 +1,7 @@
 import {
   AlertCircle,
   CalendarClock,
+  CalendarDays,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
   Scissors,
   Search,
   ShieldAlert,
+  SlidersHorizontal,
   Trash2,
   X,
   ZoomIn,
@@ -27,6 +29,7 @@ import type {
   RecordingProbeResponse,
   RecordingsListResponse,
 } from '../types/hub';
+import {RecordingsCalendar} from './RecordingsCalendar';
 
 interface RecordingsModuleProps {
   cameras: CameraDevice[];
@@ -201,6 +204,7 @@ export function RecordingsModule({
   const [dateFilter, setDateFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [searchInput, setSearchInput] = useState<string>('');
+  const [filterTab, setFilterTab] = useState<'calendar' | 'filters'>('calendar');
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [probe, setProbe] = useState<RecordingProbeResponse | null>(null);
@@ -343,12 +347,38 @@ export function RecordingsModule({
 
   const timelineDates = useMemo(() => {
     const set = new Set<string>(data?.dates ?? []);
+    if (data?.daySummary) {
+      for (const key of Object.keys(data.daySummary)) set.add(key);
+    }
     for (const ev of motionEvents) {
       if (cameraFilter !== 'all' && ev.cameraId !== cameraFilter) continue;
       set.add(getLocalDateKey(ev.timestamp));
     }
     return Array.from(set).sort((a, b) => b.localeCompare(a));
   }, [data, motionEvents, cameraFilter]);
+
+  const motionCountsByDate = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const ev of motionEvents) {
+      if (cameraFilter !== 'all' && ev.cameraId !== cameraFilter) continue;
+      const key = getLocalDateKey(ev.timestamp);
+      counts[key] = (counts[key] ?? 0) + 1;
+    }
+    return counts;
+  }, [motionEvents, cameraFilter]);
+
+  const effectiveDaySummary = useMemo(() => {
+    if (data?.daySummary) return data.daySummary;
+    const fallback: Record<string, {videoCount: number; imageCount: number; totalBytes: number}> = {};
+    for (const item of data?.items ?? []) {
+      const entry = fallback[item.dateKey] ?? {videoCount: 0, imageCount: 0, totalBytes: 0};
+      if (item.isVideo) entry.videoCount += 1;
+      else if (item.isImage) entry.imageCount += 1;
+      entry.totalBytes += item.sizeBytes;
+      fallback[item.dateKey] = entry;
+    }
+    return fallback;
+  }, [data]);
 
   const timelineDateKey = useMemo(() => {
     if (dateFilter !== 'all') return dateFilter;
@@ -860,17 +890,42 @@ export function RecordingsModule({
         </div>
       </section>
 
-      {/* Filtros */}
-      <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Câmera
-            </label>
+      {/* Buscador & Calendário de Gravações */}
+      <section className="rounded-xl border border-slate-200 bg-white overflow-hidden dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 dark:border-slate-800">
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+            <button
+              type="button"
+              onClick={() => setFilterTab('calendar')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                filterTab === 'calendar'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <CalendarDays className="h-3.5 w-3.5" />
+              Calendário
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilterTab('filters')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                filterTab === 'filters'
+                  ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-900 dark:text-slate-100'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              Filtros &amp; Busca
+            </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <select
               value={cameraFilter}
               onChange={(e) => setCameraFilter(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              aria-label="Filtrar por câmera"
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               <option value="all">Todas as câmeras</option>
               {cameras.map((cam) => (
@@ -879,59 +934,108 @@ export function RecordingsModule({
                 </option>
               ))}
             </select>
+            {dateFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilter('all');
+                  setActiveMotionEvent(null);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+              >
+                {formatDateLabel(dateFilter)}
+                <X className="h-3 w-3" />
+              </button>
+            )}
           </div>
+        </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Data
-            </label>
-            <select
-              value={dateFilter}
-              onChange={(e) => {
-                setDateFilter(e.target.value);
+        <div className="p-4">
+          {filterTab === 'calendar' ? (
+            <RecordingsCalendar
+              selectedDate={dateFilter}
+              daySummary={effectiveDaySummary}
+              motionCountsByDate={motionCountsByDate}
+              onSelectDate={(key) => {
+                setDateFilter(key);
                 setActiveMotionEvent(null);
+                setZoomIdx(0);
+                setViewStartMin(0);
               }}
-              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="all">Todas as datas</option>
-              {timelineDates.map((d) => (
-                <option key={d} value={d}>
-                  {formatDateLabel(d)}
-                </option>
-              ))}
-            </select>
-          </div>
+            />
+          ) : (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Câmera
+                </label>
+                <select
+                  value={cameraFilter}
+                  onChange={(e) => setCameraFilter(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="all">Todas as câmeras</option>
+                  {cameras.map((cam) => (
+                    <option key={cam.id} value={cam.id}>
+                      {cam.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Tipo
-            </label>
-            <select
-              value={typeFilter}
-              onChange={(e) => setTypeFilter(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="all">Todos</option>
-              <option value="video">Vídeos (.mp4, .mkv, .ts...)</option>
-              <option value="image">Snapshots (.jpg)</option>
-            </select>
-          </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Data
+                </label>
+                <select
+                  value={dateFilter}
+                  onChange={(e) => {
+                    setDateFilter(e.target.value);
+                    setActiveMotionEvent(null);
+                  }}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="all">Todas as datas</option>
+                  {timelineDates.map((d) => (
+                    <option key={d} value={d}>
+                      {formatDateLabel(d)}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          <div>
-            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              Buscar arquivo
-            </label>
-            <div className="relative mt-1">
-              <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
-              <input
-                type="text"
-                value={searchInput}
-                onChange={(e) => setSearchInput(e.target.value)}
-                placeholder="Nome ou data..."
-                className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Tipo
+                </label>
+                <select
+                  value={typeFilter}
+                  onChange={(e) => setTypeFilter(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="all">Todos</option>
+                  <option value="video">Vídeos (.mp4, .mkv, .ts...)</option>
+                  <option value="image">Snapshots (.jpg)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Buscar arquivo
+                </label>
+                <div className="relative mt-1">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchInput}
+                    onChange={(e) => setSearchInput(e.target.value)}
+                    placeholder="Nome ou data..."
+                    className="w-full rounded-lg border border-slate-200 bg-white pl-8 pr-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </section>
 
