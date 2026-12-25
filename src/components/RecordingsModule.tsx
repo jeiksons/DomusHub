@@ -50,6 +50,7 @@ interface RecordingsModuleProps {
   }) => Promise<RecordingsListResponse>;
   onProbeRecording: (cameraId: string, relPath: string) => Promise<RecordingProbeResponse>;
   onGetStreamUrl: (cameraId: string, relPath: string) => string;
+  onGetThumbnailUrl?: (cameraId: string, relPath: string, seconds: number) => string;
   onGetDownloadUrl: (cameraId: string, relPath: string) => string;
   onDeleteRecording: (cameraId: string, relPath: string) => Promise<unknown>;
   onDownloadClip: (payload: {
@@ -190,6 +191,7 @@ export function RecordingsModule({
   onFetchRecordings,
   onProbeRecording,
   onGetStreamUrl,
+  onGetThumbnailUrl,
   onGetDownloadUrl,
   onDeleteRecording,
   onDownloadClip,
@@ -228,12 +230,64 @@ export function RecordingsModule({
     fileName?: string;
   } | null>(null);
 
+  const [scenePreview, setScenePreview] = useState<{
+    clientX: number;
+    anchorTopY: number;
+    title: string;
+    timeLabel: string;
+    subtitle?: string;
+    pendingUrl: string | null;
+    instant?: boolean;
+  } | null>(null);
+  const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
+  const [previewImgStatus, setPreviewImgStatus] = useState<'idle' | 'loading' | 'loaded' | 'error'>('idle');
+  const [timelineHoverLine, setTimelineHoverLine] = useState<{camId: string; leftPct: number} | null>(null);
+  const [trimHoverPct, setTrimHoverPct] = useState<number | null>(null);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playerSectionRef = useRef<HTMLElement | null>(null);
   const timelineTracksRef = useRef<HTMLDivElement | null>(null);
   const minimapRef = useRef<HTMLDivElement | null>(null);
   const pendingSeekRef = useRef<{itemId: string; seconds: number; autoPlay: boolean} | null>(null);
   const pendingJumpEventRef = useRef<MotionEvent | null>(null);
+
+  // Debounce FFmpeg thumbnail requests while hovering across a video timeline
+  const pendingPreviewUrl = scenePreview?.pendingUrl ?? null;
+  const previewIsInstant = Boolean(scenePreview?.instant);
+  useEffect(() => {
+    if (!pendingPreviewUrl) {
+      setActivePreviewUrl(null);
+      setPreviewImgStatus('idle');
+      return;
+    }
+    if (previewIsInstant) {
+      setActivePreviewUrl((prev) => {
+        if (prev === pendingPreviewUrl) return prev;
+        setPreviewImgStatus('loading');
+        return pendingPreviewUrl;
+      });
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setActivePreviewUrl((prev) => {
+        if (prev === pendingPreviewUrl) return prev;
+        setPreviewImgStatus('loading');
+        return pendingPreviewUrl;
+      });
+    }, 140);
+    return () => window.clearTimeout(timer);
+  }, [pendingPreviewUrl, previewIsInstant]);
+
+  useEffect(() => {
+    if (!scenePreview) return;
+    const hide = () => {
+      setScenePreview(null);
+      setTimelineHoverLine(null);
+      setTrimHoverPct(null);
+    };
+    window.addEventListener('scroll', hide, true);
+    return () => window.removeEventListener('scroll', hide, true);
+  }, [scenePreview]);
 
   // Timeline zoom & pan state (window size in minutes + start offset in minutes of day)
   const [zoomIdx, setZoomIdx] = useState<number>(0);
@@ -677,7 +731,7 @@ export function RecordingsModule({
             hour: '2-digit',
             minute: '2-digit',
           });
-          return {item, segStartMin, segEndMin, kind, timeLabel: `${startLabel}–${endLabel}`};
+          return {item, segStartMin, segEndMin, range, kind, timeLabel: `${startLabel}–${endLabel}`};
         });
 
       const blocks = allBlocks
@@ -687,7 +741,16 @@ export function RecordingsModule({
           const clippedEnd = Math.min(b.segEndMin, viewEndMin);
           const leftPct = Math.max(0, Math.min(99.5, ((clippedStart - viewStartMin) / windowMin) * 100));
           const widthPct = Math.max(0.6, Math.min(100 - leftPct, ((clippedEnd - clippedStart) / windowMin) * 100));
-          return {item: b.item, leftPct, widthPct, kind: b.kind, timeLabel: b.timeLabel};
+          return {
+            item: b.item,
+            leftPct,
+            widthPct,
+            kind: b.kind,
+            timeLabel: b.timeLabel,
+            segStartMin: b.segStartMin,
+            segEndMin: b.segEndMin,
+            range: b.range,
+          };
         });
 
       const allMarkers = eventsOnDay
@@ -1285,7 +1348,13 @@ export function RecordingsModule({
                     </div>
                   </button>
 
-                  <div className="relative h-10 w-full flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950">
+                  <div
+                    onMouseLeave={() => {
+                      setScenePreview(null);
+                      setTimelineHoverLine(null);
+                    }}
+                    className="relative h-10 w-full flex-1 overflow-hidden rounded-lg border border-slate-200 bg-slate-100 dark:border-slate-800 dark:bg-slate-950"
+                  >
                     {timelineAxisTicks.slice(0, -1).map((tick) => (
                       <div
                         key={tick.key}
@@ -1293,6 +1362,13 @@ export function RecordingsModule({
                         className="pointer-events-none absolute top-0 bottom-0 border-l border-slate-200/80 dark:border-slate-800"
                       />
                     ))}
+
+                    {timelineHoverLine && timelineHoverLine.camId === cam.id && (
+                      <div
+                        style={{left: `${timelineHoverLine.leftPct}%`}}
+                        className="pointer-events-none absolute top-0 bottom-0 z-30 w-px bg-slate-900/75 dark:bg-white/80"
+                      />
+                    )}
 
                     {blocks.length === 0 && markers.length === 0 && (
                       <span className="pointer-events-none absolute inset-0 flex items-center justify-center font-mono text-[10px] text-slate-400">
@@ -1305,25 +1381,100 @@ export function RecordingsModule({
                     )}
 
                     {/* Segmentos gravados */}
-                    {blocks.map(({item, leftPct, widthPct, kind, timeLabel}) => {
+                    {blocks.map(({item, leftPct, widthPct, kind, timeLabel, segStartMin, segEndMin, range}) => {
                       const isSelected = selectedItem?.id === item.id;
                       const colorCls = isSelected
                         ? 'bg-red-600 z-10'
                         : kind === 'snapshot'
                           ? 'bg-emerald-500 hover:bg-emerald-400'
                           : 'bg-sky-500 hover:bg-sky-400';
+
+                      const computeCursorMoment = (e: React.MouseEvent<HTMLButtonElement>) => {
+                        const track = e.currentTarget.parentElement;
+                        const trackRect = track?.getBoundingClientRect();
+                        const segDurationSec = Math.max(1, (range.endMs - range.startMs) / 1000);
+                        if (!trackRect || trackRect.width <= 0) {
+                          return {
+                            seekSec: 0,
+                            clockLabel: timeLabel,
+                            trackLeftPct: leftPct,
+                            anchorTopY: e.currentTarget.getBoundingClientRect().top,
+                          };
+                        }
+                        const relTrack = Math.max(0, Math.min(1, (e.clientX - trackRect.left) / trackRect.width));
+                        const cursorMin = viewStartMin + relTrack * windowMin;
+                        const segSpanMin = Math.max(0.01, segEndMin - segStartMin);
+                        const segFrac = Math.max(0, Math.min(1, (cursorMin - segStartMin) / segSpanMin));
+                        const seekSec = Math.max(0, Math.min(segDurationSec, segFrac * segDurationSec));
+                        const cursorMs = range.startMs + seekSec * 1000;
+                        const clockLabel = new Date(cursorMs).toLocaleTimeString('pt-BR');
+                        return {
+                          seekSec,
+                          clockLabel,
+                          trackLeftPct: relTrack * 100,
+                          anchorTopY: trackRect.top,
+                        };
+                      };
+
                       return (
                         <button
                           key={`tl-${item.id}`}
                           type="button"
-                          onClick={() => {
+                          onMouseMove={(e) => {
+                            const {seekSec, clockLabel, trackLeftPct, anchorTopY} = computeCursorMoment(e);
+                            setTimelineHoverLine({camId: cam.id, leftPct: trackLeftPct});
+                            if (kind === 'video') {
+                              const thumbUrl = onGetThumbnailUrl
+                                ? onGetThumbnailUrl(item.cameraId, item.relativePath, seekSec)
+                                : null;
+                              setScenePreview({
+                                clientX: e.clientX,
+                                anchorTopY,
+                                title: cam.name,
+                                timeLabel: clockLabel,
+                                subtitle: `Clique para ir para ${formatSeconds(seekSec)}`,
+                                pendingUrl: thumbUrl,
+                                instant: false,
+                              });
+                            } else {
+                              setScenePreview({
+                                clientX: e.clientX,
+                                anchorTopY,
+                                title: `${cam.name} · Snapshot`,
+                                timeLabel: clockLabel,
+                                subtitle: item.fileName,
+                                pendingUrl: onGetStreamUrl(item.cameraId, item.relativePath),
+                                instant: true,
+                              });
+                            }
+                          }}
+                          onMouseLeave={() => {
+                            setScenePreview(null);
+                            setTimelineHoverLine(null);
+                          }}
+                          onClick={(e) => {
+                            const {seekSec} = computeCursorMoment(e);
                             setActiveMotionEvent(null);
                             setMotionNotice(null);
-                            setSelectedId(item.id);
+                            if (kind === 'video' && seekSec > 1) {
+                              if (selectedId === item.id && videoRef.current && videoRef.current.readyState >= 1) {
+                                pendingSeekRef.current = null;
+                                applySeekNow(seekSec, true);
+                              } else {
+                                pendingSeekRef.current = {
+                                  itemId: item.id,
+                                  seconds: seekSec,
+                                  autoPlay: true,
+                                };
+                                setSelectedId(item.id);
+                              }
+                            } else {
+                              pendingSeekRef.current = null;
+                              setSelectedId(item.id);
+                            }
                           }}
-                          title={`${cam.name} · ${timeLabel} · ${item.fileName}`}
                           style={{left: `${leftPct}%`, width: `${widthPct}%`}}
-                          className={`absolute top-2.5 bottom-2 rounded-[2px] transition-colors ${colorCls}`}
+                          className={`absolute top-2.5 bottom-2 rounded-[2px] cursor-pointer transition-colors ${colorCls}`}
                         />
                       );
                     })}
@@ -1335,11 +1486,31 @@ export function RecordingsModule({
                         <button
                           key={`mv-${ev.id}`}
                           type="button"
+                          onMouseEnter={(e) => {
+                            const trackRect = e.currentTarget.parentElement?.getBoundingClientRect();
+                            const snapUrl =
+                              ev.snapshotUrl && onGetMotionSnapshotUrl
+                                ? onGetMotionSnapshotUrl(ev.snapshotUrl)
+                                : null;
+                            setTimelineHoverLine({camId: cam.id, leftPct});
+                            setScenePreview({
+                              clientX: e.clientX,
+                              anchorTopY: trackRect?.top ?? e.currentTarget.getBoundingClientRect().top,
+                              title: `${cam.name} · Movimento`,
+                              timeLabel,
+                              subtitle: `Intensidade ${ev.intensity.toFixed(1)}%${
+                                hasVideo ? ' · Clique para ver vídeo' : ' · Só snapshot'
+                              }`,
+                              pendingUrl: snapUrl,
+                              instant: true,
+                            });
+                          }}
+                          onMouseLeave={() => {
+                            setScenePreview(null);
+                            setTimelineHoverLine(null);
+                          }}
                           onClick={() => handleJumpToMotionEvent(ev)}
                           aria-label={`Movimento em ${cam.name} às ${timeLabel}`}
-                          title={`${cam.name} · Movimento às ${timeLabel} (${ev.intensity.toFixed(1)}%)${
-                            hasVideo ? ' · Clique para abrir o vídeo' : ' · Sem vídeo gravado neste horário'
-                          }`}
                           style={{left: `${leftPct}%`}}
                           className={`group absolute top-0 bottom-0 z-20 -translate-x-1/2 flex flex-col items-center justify-start focus:outline-none ${
                             isSelected ? 'z-30' : ''
@@ -1980,24 +2151,65 @@ export function RecordingsModule({
                       </span>
                     </div>
 
-                    {/* Barra visual do intervalo com marcadores de movimento */}
-                    <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                    {/* Barra visual do intervalo com prévia da cena ao passar o mouse e marcadores de movimento */}
+                    <div
+                      onMouseMove={(e) => {
+                        if (videoDuration <= 0 || !selectedItem?.isVideo) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width <= 0) return;
+                        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        const sec = frac * videoDuration;
+                        setTrimHoverPct(frac * 100);
+                        setScenePreview({
+                          clientX: e.clientX,
+                          anchorTopY: rect.top,
+                          title: selectedItem.cameraName,
+                          timeLabel: formatSeconds(sec),
+                          subtitle: 'Clique para pular para este momento',
+                          pendingUrl: onGetThumbnailUrl
+                            ? onGetThumbnailUrl(selectedItem.cameraId, selectedItem.relativePath, sec)
+                            : null,
+                          instant: false,
+                        });
+                      }}
+                      onMouseLeave={() => {
+                        setTrimHoverPct(null);
+                        setScenePreview(null);
+                      }}
+                      onClick={(e) => {
+                        if (videoDuration <= 0 || !selectedItem?.isVideo) return;
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        if (rect.width <= 0) return;
+                        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        applySeekNow(frac * videoDuration, true);
+                      }}
+                      className={`relative h-3.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800 ${
+                        videoDuration > 0 ? 'cursor-pointer' : ''
+                      }`}
+                    >
                       <div
                         className="absolute top-0 bottom-0 rounded-full bg-slate-900 dark:bg-slate-100"
                         style={{left: `${trimLeftPct}%`, width: `${trimWidthPct}%`}}
                       />
+                      {trimHoverPct !== null && (
+                        <div
+                          style={{left: `${trimHoverPct}%`}}
+                          className="pointer-events-none absolute top-0 bottom-0 z-10 w-0.5 -translate-x-1/2 bg-sky-500"
+                        />
+                      )}
                       {videoDuration > 0 &&
                         selectedVideoMotions.map(({ev, seekSeconds}) => (
                           <button
                             key={`bar-mv-${ev.id}`}
                             type="button"
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation();
                               setActiveMotionEvent(ev);
                               applySeekNow(seekSeconds, true);
                             }}
                             title={`Pular para movimento (${ev.intensity.toFixed(1)}%)`}
                             style={{left: `${Math.max(1, Math.min(99, (seekSeconds / videoDuration) * 100))}%`}}
-                            className="absolute top-0 bottom-0 w-1 -translate-x-1/2 bg-amber-500 hover:bg-amber-400"
+                            className="absolute top-0 bottom-0 z-20 w-1 -translate-x-1/2 bg-amber-500 hover:bg-amber-400"
                           />
                         ))}
                     </div>
@@ -2215,6 +2427,65 @@ export function RecordingsModule({
           </div>
         </div>
       )}
+
+      {/* Prévia flutuante da cena ao passar o cursor na linha do tempo */}
+      {scenePreview && (() => {
+        const cardW = 232;
+        const cardEstH = 192;
+        const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+        const left = Math.max(12, Math.min(vw - cardW - 12, scenePreview.clientX - cardW / 2));
+        const showBelow = scenePreview.anchorTopY - cardEstH < 12;
+        const top = showBelow ? scenePreview.anchorTopY + 48 : scenePreview.anchorTopY - cardEstH;
+        return (
+          <div
+            style={{left: `${left}px`, top: `${top}px`, width: `${cardW}px`}}
+            className="pointer-events-none fixed z-50 overflow-hidden rounded-lg border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-sm"
+          >
+            <div className="relative flex aspect-video items-center justify-center bg-slate-900">
+              {activePreviewUrl ? (
+                <>
+                  <img
+                    src={activePreviewUrl}
+                    alt={scenePreview.title}
+                    onLoad={() => setPreviewImgStatus('loaded')}
+                    onError={() => setPreviewImgStatus('error')}
+                    className={`h-full w-full object-cover transition-opacity duration-150 ${
+                      previewImgStatus === 'loaded' ? 'opacity-100' : 'opacity-0'
+                    }`}
+                  />
+                  {previewImgStatus === 'loading' && (
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+                    </div>
+                  )}
+                  {previewImgStatus === 'error' && (
+                    <span className="absolute inset-0 flex items-center justify-center px-2 text-center text-[10px] text-slate-400">
+                      Prévia indisponível
+                    </span>
+                  )}
+                </>
+              ) : scenePreview.pendingUrl ? (
+                <Loader2 className="h-5 w-5 animate-spin text-sky-400" />
+              ) : (
+                <span className="px-2 text-center text-[10px] text-slate-400">
+                  Sem imagem disponível
+                </span>
+              )}
+
+              <span className="absolute bottom-1.5 right-1.5 rounded bg-slate-950/85 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white tabular-nums">
+                {scenePreview.timeLabel}
+              </span>
+            </div>
+
+            <div className="px-2.5 py-1.5">
+              <p className="truncate text-[11px] font-semibold text-white">{scenePreview.title}</p>
+              {scenePreview.subtitle && (
+                <p className="truncate font-mono text-[10px] text-slate-300">{scenePreview.subtitle}</p>
+              )}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

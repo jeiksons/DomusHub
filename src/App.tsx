@@ -95,6 +95,7 @@ export default function App() {
     fetchRecordings,
     probeRecording,
     getRecordingStreamUrl,
+    getRecordingThumbnailUrl,
     getRecordingDownloadUrl,
     deleteRecordingFile,
     downloadRecordingClip,
@@ -341,6 +342,7 @@ export default function App() {
                       onFetchRecordings={fetchRecordings}
                       onProbeRecording={probeRecording}
                       onGetStreamUrl={getRecordingStreamUrl}
+                      onGetThumbnailUrl={getRecordingThumbnailUrl}
                       onGetDownloadUrl={getRecordingDownloadUrl}
                       onDeleteRecording={deleteRecordingFile}
                       onDownloadClip={downloadRecordingClip}

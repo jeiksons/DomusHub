@@ -603,6 +603,15 @@ export function useHubConnection(customBaseUrl: string) {
     [buildHttpUrl],
   );
 
+  const getRecordingThumbnailUrl = useCallback(
+    (cameraId: string, relPath: string, seconds: number): string => {
+      const bucket = Math.max(0, Math.floor(seconds / 2) * 2);
+      const params = new URLSearchParams({cameraId, path: relPath, seconds: String(bucket)});
+      return buildHttpUrl(`/api/recordings/thumbnail?${params.toString()}`);
+    },
+    [buildHttpUrl],
+  );
+
   const getRecordingDownloadUrl = useCallback(
     (cameraId: string, relPath: string): string => {
       const params = new URLSearchParams({cameraId, path: relPath});
@@ -766,6 +775,7 @@ export function useHubConnection(customBaseUrl: string) {
     fetchRecordings,
     probeRecording,
     getRecordingStreamUrl,
+    getRecordingThumbnailUrl,
     getRecordingDownloadUrl,
     deleteRecordingFile,
     downloadRecordingClip,

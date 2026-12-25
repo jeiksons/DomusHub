@@ -4764,6 +4764,154 @@ async function startServer(): Promise<void> {
     res.json(info);
   });
 
+  const THUMB_CACHE_MAX = 200;
+  const thumbCache = new Map<string, Buffer>();
+  let activeThumbJobs = 0;
+
+  const getThumbFromCache = (key: string): Buffer | null => {
+    const hit = thumbCache.get(key);
+    if (!hit) return null;
+    // refresh LRU order
+    thumbCache.delete(key);
+    thumbCache.set(key, hit);
+    return hit;
+  };
+
+  const setThumbCache = (key: string, buf: Buffer): void => {
+    if (thumbCache.size >= THUMB_CACHE_MAX) {
+      const oldestKey = thumbCache.keys().next().value;
+      if (oldestKey) thumbCache.delete(oldestKey);
+    }
+    thumbCache.set(key, buf);
+  };
+
+  app.get('/api/recordings/thumbnail', (req, res) => {
+    const cameraId = String(req.query.cameraId || '');
+    const relPath = String(req.query.path || '');
+    const resolved = resolveSafeRecordingPath(cameraId, relPath);
+    if (!resolved) {
+      res.status(404).end();
+      return;
+    }
+
+    if (IMAGE_EXTS.has(resolved.ext)) {
+      res.setHeader('Content-Type', MIME_TYPES[resolved.ext] || 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      fs.createReadStream(resolved.fullPath).pipe(res);
+      return;
+    }
+
+    if (!VIDEO_EXTS.has(resolved.ext)) {
+      res.status(404).end();
+      return;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(resolved.fullPath);
+    } catch {
+      res.status(404).end();
+      return;
+    }
+    if (stat.size === 0) {
+      res.status(422).end();
+      return;
+    }
+
+    const rawSec = Number(req.query.seconds);
+    const clampedSec = Number.isFinite(rawSec) ? Math.max(0, Math.min(86400, rawSec)) : 0;
+    const bucketSec = Math.floor(clampedSec / 2) * 2;
+    const cacheKey = `${resolved.safeId}|${resolved.fullPath}|${stat.size}|${Math.floor(stat.mtimeMs)}|${bucketSec}`;
+
+    const cached = getThumbFromCache(cacheKey);
+    if (cached) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(cached);
+      return;
+    }
+
+    if (activeThumbJobs >= 2) {
+      res.status(503).end();
+      return;
+    }
+
+    activeThumbJobs += 1;
+    let finished = false;
+    const chunks: Buffer[] = [];
+    const proc = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-ss',
+        String(bucketSec),
+        '-i',
+        resolved.fullPath,
+        '-frames:v',
+        '1',
+        '-vf',
+        'scale=240:-2',
+        '-q:v',
+        '6',
+        '-f',
+        'image2',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+      ],
+      {stdio: ['ignore', 'pipe', 'ignore']},
+    );
+
+    const finish = (ok: boolean) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      activeThumbJobs = Math.max(0, activeThumbJobs - 1);
+      if (res.writableEnded || res.destroyed) return;
+      if (!ok || chunks.length === 0) {
+        res.status(422).end();
+        return;
+      }
+      const buf = Buffer.concat(chunks);
+      if (buf.length < 128) {
+        res.status(422).end();
+        return;
+      }
+      setThumbCache(cacheKey, buf);
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      res.send(buf);
+    };
+
+    const timer = setTimeout(() => {
+      try {
+        proc.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish(false);
+    }, 4500);
+
+    req.on('close', () => {
+      if (!finished) {
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
+        finish(false);
+      }
+    });
+
+    proc.stdout?.on('data', (chunk: Buffer) => {
+      if (!finished) chunks.push(chunk);
+    });
+    proc.on('error', () => finish(false));
+    proc.on('exit', (code) => finish(code === 0));
+  });
+
   app.get('/api/recordings/stream', (req, res) => {
     const cameraId = String(req.query.cameraId || '');
     const relPath = String(req.query.path || '');
