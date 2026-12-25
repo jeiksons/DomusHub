@@ -529,8 +529,12 @@ function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
   const cfg = hubState.storageConfig;
   const resolvedDir = path.resolve(cfg.recordingsDir || DEFAULT_RECORDINGS_DIR);
   const nowMs = Date.now();
+  const activeGuardMs = 120_000;
   let freedBytes = 0;
   let deletedFiles = 0;
+  let emergencyCleaned = 0;
+
+  const isActiveFile = (file: RecordingFileInfo): boolean => nowMs - file.mtimeMs < activeGuardMs;
 
   const deleteFileSafe = (file: RecordingFileInfo): boolean => {
     const normFile = path.resolve(file.fullPath);
@@ -546,11 +550,13 @@ function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
   };
 
   const remainingLoopFiles: RecordingFileInfo[] = [];
+  const activeCamFolders = new Set<string>();
   let totalUsedBytes = 0;
 
   // 1. Per-camera retention days and individual loop quota (FIFO oldest-first)
   for (const cam of hubState.cameras) {
     const safeId = safeCameraFolderName(cam.id);
+    activeCamFolders.add(safeId);
     const camDir = path.join(resolvedDir, safeId);
     const files = collectRecordingFiles(camDir, cam.id).sort((a, b) => a.mtimeMs - b.mtimeMs);
     let camUsed = files.reduce((sum, f) => sum + f.size, 0);
@@ -559,6 +565,9 @@ function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
     const loopEnabled = cam.loopRecording !== false;
 
     for (const file of files) {
+      if (isActiveFile(file)) {
+        continue;
+      }
       const expired = loopEnabled && nowMs - file.mtimeMs > retentionMs;
       const overQuota = loopEnabled && camUsed > quotaBytes;
       if (expired || overQuota) {
@@ -574,6 +583,24 @@ function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
     totalUsedBytes += Math.max(0, camUsed);
   }
 
+  // Coleta também pastas órfãs (de câmeras removidas) para o pool de proteção contra disco cheio
+  const orphanFiles: RecordingFileInfo[] = [];
+  if (fs.existsSync(resolvedDir)) {
+    try {
+      const entries = fs.readdirSync(resolvedDir, {withFileTypes: true});
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        if (activeCamFolders.has(entry.name)) continue;
+        const folderPath = path.join(resolvedDir, entry.name);
+        for (const f of collectRecordingFiles(folderPath, entry.name)) {
+          if (!isActiveFile(f)) orphanFiles.push(f);
+        }
+      }
+    } catch {
+      // ignore unreadable recordings root
+    }
+  }
+
   // 2. Global loop quota across all cameras with loop enabled
   const globalQuotaBytes = Math.max(1, Number(cfg.totalQuotaGb || 120)) * BYTES_PER_GB;
   if (totalUsedBytes > globalQuotaBytes) {
@@ -586,19 +613,53 @@ function enforceStorageQuotas(trigger: 'auto' | 'manual'): {
     }
   }
 
-  cfg.lastCleanupAt = nowIso();
-  cfg.lastFreedBytes = freedBytes;
+  // 3. Real free-disk-space safety guard (protege contra disco cheio mesmo se totalQuotaGb > disco físico)
+  let totalDiskBytes = 0;
+  let freeDiskBytes = 0;
+  const statTarget = fs.existsSync(resolvedDir) ? resolvedDir : __dirname;
+  try {
+    const stats = fs.statfsSync(statTarget);
+    totalDiskBytes = Number(stats.blocks) * Number(stats.bsize);
+    freeDiskBytes = Number(stats.bavail) * Number(stats.bsize);
+  } catch {
+    // ignore statfs failure
+  }
+
+  const rawMinFree = Math.round(totalDiskBytes * 0.08);
+  const minFreeBytes =
+    totalDiskBytes > 0
+      ? Math.min(totalDiskBytes * 0.25, Math.min(10 * BYTES_PER_GB, Math.max(2 * BYTES_PER_GB, rawMinFree)))
+      : 0;
+
+  if (minFreeBytes > 0 && freeDiskBytes < minFreeBytes) {
+    const emergencyPool = [
+      ...orphanFiles,
+      ...remainingLoopFiles.filter((f) => fs.existsSync(f.fullPath)),
+    ].sort((a, b) => a.mtimeMs - b.mtimeMs);
+
+    for (const file of emergencyPool) {
+      if (freeDiskBytes >= minFreeBytes) break;
+      if (deleteFileSafe(file)) {
+        freeDiskBytes += file.size;
+        emergencyCleaned += 1;
+      }
+    }
+  }
 
   if (trigger === 'manual' || deletedFiles > 0) {
+    cfg.lastCleanupAt = nowIso();
+    cfg.lastFreedBytes = freedBytes;
+    const extra =
+      emergencyCleaned > 0
+        ? ` · reserva de espaço livre (${formatBytes(minFreeBytes)})`
+        : '';
     const log = appendLog(
       'Armazenamento',
-      trigger === 'manual' ? 'Loop Manual' : 'Loop Automático',
+      trigger === 'manual' ? 'Loop Manual' : emergencyCleaned > 0 ? 'Proteção de Disco' : 'Loop Automático',
       `Limpeza FIFO concluída: ${deletedFiles} arquivo(s) removido(s) (${formatBytes(freedBytes)})`,
-      `${resolvedDir} · cota global ${cfg.totalQuotaGb} GB`,
+      `${resolvedDir} · cota global ${cfg.totalQuotaGb} GB${extra}`,
     );
     broadcastStateUpdate(log);
-  } else {
-    saveState(hubState);
   }
 
   return {freedBytes, deletedFiles, status: getStorageDiskStatus()};
@@ -5253,11 +5314,14 @@ async function startServer(): Promise<void> {
   setInterval(runSchedulerTick, 15000);
   setInterval(runRecorderWatchdog, 20000);
   setInterval(runMotionWatchdog, 30000);
+  if (hubState.storageConfig.autoCleanup) {
+    enforceStorageQuotas('auto');
+  }
   setInterval(() => {
     if (hubState.storageConfig.autoCleanup) {
       enforceStorageQuotas('auto');
     }
-  }, 5 * 60 * 1000);
+  }, 60 * 1000);
 
   const handleShutdown = async (signal: string) => {
     if (isShuttingDown) return;
