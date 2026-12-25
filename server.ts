@@ -4654,6 +4654,10 @@ async function startServer(): Promise<void> {
 
     const stat = fs.statSync(resolved.fullPath);
     const fileSize = stat.size;
+    if (fileSize === 0) {
+      res.status(422).json({error: 'Arquivo de gravação vazio (0 bytes).'});
+      return;
+    }
     const contentType = MIME_TYPES[resolved.ext] || 'application/octet-stream';
     const range = req.headers.range;
 

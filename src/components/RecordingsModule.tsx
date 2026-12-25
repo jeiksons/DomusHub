@@ -209,6 +209,12 @@ export function RecordingsModule({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [probe, setProbe] = useState<RecordingProbeResponse | null>(null);
   const [videoDuration, setVideoDuration] = useState<number>(0);
+  const [mediaStatus, setMediaStatus] = useState<
+    'idle' | 'loading' | 'buffering' | 'ready' | 'playing' | 'slow' | 'error'
+  >('idle');
+  const [mediaError, setMediaError] = useState<string | null>(null);
+  const [loadElapsedSec, setLoadElapsedSec] = useState<number>(0);
+  const [videoReloadKey, setVideoReloadKey] = useState<number>(0);
   const [clipStart, setClipStart] = useState<number>(0);
   const [clipEnd, setClipEnd] = useState<number>(0);
   const [clipError, setClipError] = useState<string | null>(null);
@@ -320,6 +326,83 @@ export function RecordingsModule({
     return data.items.find((i) => i.id === selectedId) ?? null;
   }, [data, selectedId]);
 
+  const isHevcCodec = (codec?: string | null) =>
+    Boolean(codec && /hevc|h265|hev1|hvc1/i.test(codec));
+
+  const describeVideoFailure = useCallback(
+    (
+      videoEl: HTMLVideoElement | null,
+      item: RecordingItem,
+      probeInfo: RecordingProbeResponse | null,
+    ): string => {
+      if (item.sizeBytes === 0) {
+        return 'Arquivo vazio (0 bytes). Provavelmente a gravação falhou ou foi interrompida.';
+      }
+      if (isHevcCodec(probeInfo?.codec)) {
+        return 'Este vídeo está em H.265/HEVC, codec que este navegador não consegue reproduzir. Baixe o arquivo para assistir no VLC ou mude a câmera para H.264.';
+      }
+      const ageMs = Date.now() - new Date(item.modifiedAt).getTime();
+      if (Number.isFinite(ageMs) && ageMs >= 0 && ageMs < 120_000) {
+        return 'Este arquivo ainda pode estar sendo gravado ou não foi finalizado. Aguarde alguns segundos e clique em "Tentar novamente".';
+      }
+      if (probeInfo && probeInfo.durationSeconds === null) {
+        return 'Arquivo incompleto ou corrompido (sem duração/índice legível). Baixe o arquivo para verificar no VLC.';
+      }
+      switch (videoEl?.error?.code) {
+        case 1:
+          return 'O carregamento foi cancelado pelo navegador. Clique em "Tentar novamente".';
+        case 2:
+          return 'Falha de rede ao ler o vídeo no servidor. Verifique a conexão e tente novamente.';
+        case 3:
+          return 'Erro ao decodificar o vídeo (arquivo corrompido ou codec incompatível).';
+        case 4:
+          return 'Formato ou codec de vídeo não suportado por este navegador. Baixe o arquivo para abrir no VLC.';
+        default:
+          return 'Não foi possível reproduzir este vídeo no navegador. Tente novamente ou baixe o arquivo.';
+      }
+    },
+    [],
+  );
+
+  const mediaStatusRef = useRef(mediaStatus);
+  mediaStatusRef.current = mediaStatus;
+
+  useEffect(() => {
+    setMediaError(null);
+    setLoadElapsedSec(0);
+    if (!selectedItem) {
+      setMediaStatus('idle');
+      return;
+    }
+    if (selectedItem.sizeBytes === 0) {
+      setMediaStatus('error');
+      setMediaError(
+        selectedItem.isVideo
+          ? 'Arquivo vazio (0 bytes). Provavelmente a gravação falhou ou foi interrompida.'
+          : 'Arquivo de imagem vazio (0 bytes).',
+      );
+      return;
+    }
+    setMediaStatus('loading');
+  }, [selectedItem, videoReloadKey]);
+
+  const isVideoLoading = Boolean(
+    selectedItem?.isVideo && (mediaStatus === 'loading' || mediaStatus === 'slow'),
+  );
+
+  useEffect(() => {
+    if (!isVideoLoading) return;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000);
+      setLoadElapsedSec(elapsed);
+      if (elapsed >= 8) {
+        setMediaStatus((prev) => (prev === 'loading' ? 'slow' : prev));
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isVideoLoading, selectedItem?.id, videoReloadKey]);
+
   useEffect(() => {
     let cancelled = false;
     setClipError(null);
@@ -338,12 +421,15 @@ export function RecordingsModule({
         setClipStart(0);
         setClipEnd(Math.min(info.durationSeconds, 60));
       }
+      if (mediaStatusRef.current === 'error') {
+        setMediaError(describeVideoFailure(videoRef.current, selectedItem, info));
+      }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [onProbeRecording, selectedItem]);
+  }, [describeVideoFailure, onProbeRecording, selectedItem]);
 
   const timelineDates = useMemo(() => {
     const set = new Set<string>(data?.dates ?? []);
@@ -1562,27 +1648,248 @@ export function RecordingsModule({
               </div>
             ) : (
               <>
-                <div className="overflow-hidden rounded-lg bg-slate-950 aspect-video">
+                <div className="relative overflow-hidden rounded-lg bg-slate-950 aspect-video">
                   {selectedItem.isVideo ? (
-                    <video
-                      key={selectedItem.id}
-                      ref={videoRef}
-                      src={onGetStreamUrl(selectedItem.cameraId, selectedItem.relativePath)}
-                      controls
-                      preload="metadata"
-                      onLoadedMetadata={handleVideoLoadedMetadata}
-                      className="h-full w-full object-contain"
-                    />
+                    <>
+                      <video
+                        key={`${selectedItem.id}-${videoReloadKey}`}
+                        ref={videoRef}
+                        src={onGetStreamUrl(selectedItem.cameraId, selectedItem.relativePath)}
+                        controls
+                        preload="auto"
+                        onLoadStart={() => {
+                          if (selectedItem.sizeBytes === 0) return;
+                          setMediaError(null);
+                          setLoadElapsedSec(0);
+                          setMediaStatus('loading');
+                        }}
+                        onLoadedMetadata={handleVideoLoadedMetadata}
+                        onLoadedData={() =>
+                          setMediaStatus((prev) => (prev === 'playing' || prev === 'error' ? prev : 'ready'))
+                        }
+                        onCanPlay={() =>
+                          setMediaStatus((prev) => (prev === 'playing' || prev === 'error' ? prev : 'ready'))
+                        }
+                        onPlaying={() => {
+                          setMediaError(null);
+                          setMediaStatus('playing');
+                        }}
+                        onPause={() =>
+                          setMediaStatus((prev) => (prev === 'error' ? prev : 'ready'))
+                        }
+                        onWaiting={() =>
+                          setMediaStatus((prev) =>
+                            prev === 'ready' || prev === 'playing' ? 'buffering' : prev,
+                          )
+                        }
+                        onStalled={() =>
+                          setMediaStatus((prev) =>
+                            prev === 'ready' || prev === 'playing' ? 'buffering' : prev,
+                          )
+                        }
+                        onError={(e) => {
+                          setMediaStatus('error');
+                          setMediaError(describeVideoFailure(e.currentTarget, selectedItem, probe));
+                        }}
+                        className="h-full w-full object-contain"
+                      />
+
+                      {mediaStatus === 'loading' && (
+                        <div className="pointer-events-none absolute inset-x-0 top-0 bottom-12 flex flex-col items-center justify-center gap-2 bg-slate-950/70 px-4 text-center backdrop-blur-[1px]">
+                          <Loader2 className="h-7 w-7 animate-spin text-sky-400" />
+                          <p className="text-xs font-semibold text-white">
+                            Carregando vídeo...
+                          </p>
+                          <p className="font-mono text-[11px] text-slate-300 tabular-nums">
+                            Aguardando resposta do arquivo ({loadElapsedSec}s)
+                          </p>
+                        </div>
+                      )}
+
+                      {mediaStatus === 'slow' && (
+                        <div className="pointer-events-none absolute inset-x-0 top-0 bottom-12 flex items-center justify-center bg-slate-950/65 p-4 backdrop-blur-[1px]">
+                          <div className="pointer-events-auto max-w-sm rounded-lg border border-amber-500/50 bg-slate-900/95 p-3.5 text-center shadow-lg">
+                            <div className="flex items-center justify-center gap-1.5 text-xs font-semibold text-amber-300">
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                              Demorando mais que o normal ({loadElapsedSec}s)
+                            </div>
+                            <p className="mt-1 text-[11px] text-slate-300">
+                              {isHevcCodec(probe?.codec)
+                                ? 'Codec H.265/HEVC detectado — este navegador pode não conseguir abrir o vídeo.'
+                                : 'O disco pode estar ocupado ou o arquivo pode estar incompleto/incompatível.'}
+                            </p>
+                            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setVideoReloadKey((k) => k + 1)}
+                                className="inline-flex items-center gap-1 rounded-md bg-amber-500 px-2.5 py-1.5 text-[11px] font-semibold text-slate-950 hover:bg-amber-400"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                Tentar novamente
+                              </button>
+                              <a
+                                href={onGetDownloadUrl(selectedItem.cameraId, selectedItem.relativePath)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-slate-700"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Baixar
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {mediaStatus === 'buffering' && (
+                        <div className="pointer-events-none absolute top-3 left-3 inline-flex items-center gap-1.5 rounded-full bg-slate-950/85 px-2.5 py-1 text-[11px] font-medium text-amber-300 shadow">
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          Bufferizando...
+                        </div>
+                      )}
+
+                      {mediaStatus === 'error' && (
+                        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/90 p-4">
+                          <div className="max-w-sm rounded-lg border border-red-500/50 bg-slate-900 p-4 text-center shadow-xl">
+                            <AlertCircle className="mx-auto h-7 w-7 text-red-400" />
+                            <p className="mt-2 text-xs font-semibold text-red-300">
+                              Não foi possível reproduzir este vídeo
+                            </p>
+                            <p className="mt-1 text-[11px] leading-relaxed text-slate-300">
+                              {mediaError || 'O navegador não conseguiu carregar este arquivo.'}
+                            </p>
+                            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+                              {selectedItem.sizeBytes > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setVideoReloadKey((k) => k + 1)}
+                                  className="inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-red-500"
+                                >
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                  Tentar novamente
+                                </button>
+                              )}
+                              <a
+                                href={onGetDownloadUrl(selectedItem.cameraId, selectedItem.relativePath)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-600 bg-slate-800 px-2.5 py-1.5 text-[11px] font-medium text-slate-100 hover:bg-slate-700"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                Baixar arquivo
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </>
                   ) : (
-                    <img
-                      src={onGetStreamUrl(selectedItem.cameraId, selectedItem.relativePath)}
-                      alt={selectedItem.fileName}
-                      className="h-full w-full object-contain"
-                    />
+                    <>
+                      <img
+                        key={`${selectedItem.id}-${videoReloadKey}`}
+                        src={onGetStreamUrl(selectedItem.cameraId, selectedItem.relativePath)}
+                        alt={selectedItem.fileName}
+                        onLoad={() => setMediaStatus('ready')}
+                        onError={() => {
+                          setMediaStatus('error');
+                          setMediaError('Não foi possível carregar esta imagem.');
+                        }}
+                        className="h-full w-full object-contain"
+                      />
+                      {mediaStatus === 'loading' && (
+                        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/70">
+                          <Loader2 className="h-6 w-6 animate-spin text-sky-400" />
+                          <p className="text-xs font-medium text-white">Carregando imagem...</p>
+                        </div>
+                      )}
+                      {mediaStatus === 'error' && (
+                        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/90 p-4 text-center">
+                          <AlertCircle className="h-6 w-6 text-red-400" />
+                          <p className="text-xs font-semibold text-red-300">
+                            {mediaError || 'Não foi possível carregar esta imagem.'}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setVideoReloadKey((k) => k + 1)}
+                            className="mt-1 inline-flex items-center gap-1 rounded-md bg-red-600 px-2.5 py-1.5 text-[11px] font-semibold text-white hover:bg-red-500"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Tentar novamente
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </div>
 
-                <div className="space-y-1">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {selectedItem.isVideo ? (
+                      <>
+                        {mediaStatus === 'loading' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Carregando vídeo... ({loadElapsedSec}s)
+                          </span>
+                        )}
+                        {mediaStatus === 'slow' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Carregando lentamente ({loadElapsedSec}s) — aguarde ou baixe
+                          </span>
+                        )}
+                        {mediaStatus === 'buffering' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Bufferizando...
+                          </span>
+                        )}
+                        {mediaStatus === 'ready' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            <Check className="h-3 w-3" />
+                            Pronto para reproduzir
+                          </span>
+                        )}
+                        {mediaStatus === 'playing' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            <span className="h-2 w-2 rounded-full bg-emerald-500 animate-pulse" />
+                            Reproduzindo
+                          </span>
+                        )}
+                        {mediaStatus === 'error' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-red-300 bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
+                            <AlertCircle className="h-3 w-3" />
+                            Não vai reproduzir
+                          </span>
+                        )}
+                        {isHevcCodec(probe?.codec) &&
+                          mediaStatus !== 'playing' &&
+                          mediaStatus !== 'ready' &&
+                          mediaStatus !== 'error' && (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-800 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-300">
+                              H.265/HEVC: pode não tocar no navegador
+                            </span>
+                          )}
+                      </>
+                    ) : (
+                      <>
+                        {mediaStatus === 'loading' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-medium text-sky-700 dark:border-sky-800/70 dark:bg-sky-950/50 dark:text-sky-300">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Carregando imagem...
+                          </span>
+                        )}
+                        {mediaStatus === 'ready' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            <Check className="h-3 w-3" />
+                            Imagem carregada
+                          </span>
+                        )}
+                        {mediaStatus === 'error' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-red-300 bg-red-50 px-2.5 py-0.5 text-[11px] font-semibold text-red-700 dark:border-red-800/70 dark:bg-red-950/50 dark:text-red-300">
+                            <AlertCircle className="h-3 w-3" />
+                            Falha ao carregar imagem
+                          </span>
+                        )}
+                      </>
+                    )}
+                  </div>
                   <p className="font-mono text-xs font-medium text-slate-900 break-all dark:text-slate-100">
                     {selectedItem.fileName}
                   </p>
